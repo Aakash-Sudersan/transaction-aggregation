@@ -15,7 +15,6 @@ import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.serialization.StringDeserializer;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.redis.core.StringRedisTemplate;
-import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.kafka.support.serializer.JsonDeserializer;
 import org.springframework.stereotype.Service;
 
@@ -23,25 +22,23 @@ import org.springframework.stereotype.Service;
 @Service
 public class KafkaAggregateRebuilder {
     private static final Duration POLL_TIMEOUT = Duration.ofMillis(250);
-    private static final DefaultRedisScript<Long> PROMOTE = new DefaultRedisScript<>(
-            "redis.call('SET', KEYS[1], ARGV[1]); redis.call('SET', KEYS[2], 'true'); return 1", Long.class);
-    private static final DefaultRedisScript<Long> CLEAR_FAILED = new DefaultRedisScript<>(
-            "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end", Long.class);
     private final String bootstrapServers;
     private final String topic;
     private final StringRedisTemplate redis;
     private final CompletedTransactionMapper mapper;
     private final Clock clock;
+    private final RedisRebuildLease lease;
     private final AtomicBoolean rebuilding = new AtomicBoolean();
 
     public KafkaAggregateRebuilder(@Value("${spring.kafka.bootstrap-servers}") String bootstrapServers,
-            @Value("${app.kafka.completed-topic}") String topic, StringRedisTemplate redis,
-            CompletedTransactionMapper mapper, Clock clock) {
+            @Value("${app.kafka.completed-topic}") String topic,
+            StringRedisTemplate redis, CompletedTransactionMapper mapper, Clock clock, RedisRebuildLease lease) {
         this.bootstrapServers = bootstrapServers;
         this.topic = topic;
         this.redis = redis;
         this.mapper = mapper;
         this.clock = clock;
+        this.lease = lease;
     }
 
     /** Rebuild synchronously; concurrent rebuild requests are rejected. */
@@ -49,15 +46,16 @@ public class KafkaAggregateRebuilder {
         if (!rebuilding.compareAndSet(false, true)) throw new IllegalStateException("A rebuild is already running");
         String namespace = "rebuild-" + UUID.randomUUID();
         boolean promoted = false;
-        redis.opsForValue().set("transaction:rebuilding-namespace", namespace);
         try {
+            if (!lease.acquire(namespace)) throw new IllegalStateException("Another instance owns the aggregate rebuild lease");
+            ensureLease(lease.markRebuilding(namespace));
             replayAndCatchUp(namespace);
-            redis.execute(PROMOTE, java.util.List.of("transaction:active-namespace",
-                    "transaction:namespace:" + namespace + ":ready", "transaction:rebuilding-namespace"), namespace);
+            ensureLease(lease.renew(namespace));
+            if (!lease.promote(namespace)) throw new IllegalStateException("Aggregate rebuild lease was lost before promotion");
             promoted = true;
             return namespace;
         } finally {
-            if (!promoted) redis.execute(CLEAR_FAILED, java.util.List.of("transaction:rebuilding-namespace"), namespace);
+            if (!promoted) lease.releaseIfOwned(namespace);
             rebuilding.set(false);
         }
     }
@@ -73,6 +71,7 @@ public class KafkaAggregateRebuilder {
         properties.put(JsonDeserializer.VALUE_DEFAULT_TYPE, CompletedTransactionEvent.class.getName());
         properties.put(JsonDeserializer.TRUSTED_PACKAGES, "com.example.transactionaggregation.ingestion");
         try (KafkaConsumer<String, CompletedTransactionEvent> consumer = new KafkaConsumer<>(properties)) {
+            ensureLease(lease.renew(namespace));
             var partitions = consumer.partitionsFor(topic).stream()
                     .map(info -> new TopicPartition(topic, info.partition())).toList();
             consumer.assign(partitions);
@@ -86,17 +85,18 @@ public class KafkaAggregateRebuilder {
             }
             RedisTransactionEventRepository target = new RedisTransactionEventRepository(redis, namespace);
             Map<TopicPartition, Long> boundary = consumer.endOffsets(partitions);
-            consumeTo(consumer, target, boundary);
+            consumeTo(consumer, target, boundary, namespace);
             // Take a second boundary after the first replay so the candidate includes traffic received during replay.
             Map<TopicPartition, Long> catchup = consumer.endOffsets(partitions);
-            consumeTo(consumer, target, catchup);
+            consumeTo(consumer, target, catchup, namespace);
         }
     }
 
     private void consumeTo(KafkaConsumer<String, CompletedTransactionEvent> consumer,
-            RedisTransactionEventRepository target, Map<TopicPartition, Long> boundary) {
+            RedisTransactionEventRepository target, Map<TopicPartition, Long> boundary, String namespace) {
         var earliest = clock.instant().minus(Duration.ofHours(24)).minus(Duration.ofMinutes(1));
         while (boundary.entrySet().stream().anyMatch(e -> consumer.position(e.getKey()) < e.getValue())) {
+            ensureLease(lease.renew(namespace));
             for (var record : consumer.poll(POLL_TIMEOUT)) {
                 if (record.offset() >= boundary.getOrDefault(record.partition(), Long.MAX_VALUE)) continue;
                 try {
@@ -112,5 +112,9 @@ public class KafkaAggregateRebuilder {
                 }
             }
         }
+    }
+
+    private static void ensureLease(boolean owned) {
+        if (!owned) throw new IllegalStateException("Aggregate rebuild lease ownership was lost");
     }
 }
