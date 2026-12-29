@@ -3,6 +3,7 @@ package com.example.transactionaggregation.domain;
 import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.Currency;
+import java.math.BigInteger;
 
 public record CompletedTransaction(
         String eventId,
@@ -28,5 +29,14 @@ public record CompletedTransaction(
         if (amount == null || amount.signum() <= 0) {
             throw new InvalidTransactionEventException("Transaction amount must be positive");
         }
+        int fractionDigits = Currency.getInstance(currencyCode).getDefaultFractionDigits();
+        if (fractionDigits < 0 || amount.stripTrailingZeros().scale() > fractionDigits) {
+            throw new InvalidTransactionEventException("Transaction amount exceeds the currency minor-unit precision");
+        }
+    }
+
+    public BigInteger amountMinorUnits() {
+        int fractionDigits = Currency.getInstance(currencyCode).getDefaultFractionDigits();
+        return amount.movePointRight(fractionDigits).toBigIntegerExact();
     }
 }

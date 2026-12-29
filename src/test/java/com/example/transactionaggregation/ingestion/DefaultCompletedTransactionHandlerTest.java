@@ -85,6 +85,13 @@ class DefaultCompletedTransactionHandlerTest {
         assertEquals(0, repository.insertCount);
     }
 
+    @Test
+    void rejectsAmountsWithUnsupportedMinorUnitPrecisionWithoutRounding() {
+        assertThrows(InvalidTransactionEventException.class,
+                () -> handler.handle(event("txn-precision", "2026-12-24T11:00:00Z", "12.345")));
+        assertEquals(0, repository.insertCount);
+    }
+
     private static CompletedTransactionEvent event(String id, String timestamp, String amount) {
         return new CompletedTransactionEvent(
                 id,
@@ -110,11 +117,6 @@ class DefaultCompletedTransactionHandlerTest {
         @Override
         public AggregateTotals aggregateSince(Instant windowStart, Instant windowEnd) {
             return new AggregateTotals(Map.of(), null);
-        }
-
-        @Override
-        public int deleteBefore(Instant cutoff) {
-            return 0;
         }
     }
 }

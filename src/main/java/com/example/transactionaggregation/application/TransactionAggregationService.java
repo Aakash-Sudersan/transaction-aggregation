@@ -25,9 +25,13 @@ public class TransactionAggregationService {
     public AggregateResponse currentAggregate() {
         Instant calculatedAt = clock.instant();
         Instant windowStart = calculatedAt.minus(WINDOW);
+        // Minute buckets deliberately include the full minute containing the rolling-window start.
         var aggregate = repository.aggregateSince(windowStart, calculatedAt);
         Map<String, String> totals = new LinkedHashMap<>();
-        aggregate.totals().forEach((currency, amount) -> totals.put(currency, amount.stripTrailingZeros().toPlainString()));
+        aggregate.totals().forEach((currency, minorUnits) -> {
+            int scale = java.util.Currency.getInstance(currency).getDefaultFractionDigits();
+            totals.put(currency, new java.math.BigDecimal(minorUnits, scale).stripTrailingZeros().toPlainString());
+        });
         return new AggregateResponse(windowStart, calculatedAt, aggregate.lastUpdatedAt(), calculatedAt, totals);
     }
 }

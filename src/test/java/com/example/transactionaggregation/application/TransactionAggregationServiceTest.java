@@ -4,7 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.mockito.Mockito.when;
 
-import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
@@ -36,7 +36,7 @@ class TransactionAggregationServiceTest {
         Instant lastUpdatedAt = Instant.parse("2026-12-24T11:58:00Z");
         when(repository.aggregateSince(Instant.parse("2026-12-23T12:00:00Z"), REQUEST_TIME))
                 .thenReturn(new TransactionEventRepository.AggregateTotals(
-                        Map.of("USD", new BigDecimal("123.4500"), "EUR", new BigDecimal("75.1")),
+                        Map.of("USD", new BigInteger("12345"), "EUR", new BigInteger("7510")),
                         lastUpdatedAt));
 
         var response = service.currentAggregate();

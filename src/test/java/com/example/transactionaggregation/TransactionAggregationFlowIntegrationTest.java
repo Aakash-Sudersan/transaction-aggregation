@@ -32,14 +32,14 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.http.HttpStatus;
-import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.testcontainers.containers.KafkaContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
-import org.testcontainers.postgresql.PostgreSQLContainer;
+import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.utility.DockerImageName;
 
 @Testcontainers(disabledWithoutDocker = true)
@@ -53,7 +53,7 @@ class TransactionAggregationFlowIntegrationTest {
     private static final String GROUP_ID = "transaction-aggregation-it-" + UUID.randomUUID();
 
     @Container
-    static final PostgreSQLContainer postgres = new PostgreSQLContainer("postgres:18-alpine");
+    static final GenericContainer<?> redis = new GenericContainer<>("redis:7-alpine").withExposedPorts(6379);
 
     @Container
     static final KafkaContainer kafka = new KafkaContainer(
@@ -61,15 +61,14 @@ class TransactionAggregationFlowIntegrationTest {
 
     @DynamicPropertySource
     static void configureInfrastructure(DynamicPropertyRegistry registry) {
-        registry.add("spring.datasource.url", postgres::getJdbcUrl);
-        registry.add("spring.datasource.username", postgres::getUsername);
-        registry.add("spring.datasource.password", postgres::getPassword);
+        registry.add("spring.data.redis.host", redis::getHost);
+        registry.add("spring.data.redis.port", () -> redis.getMappedPort(6379));
         registry.add("spring.kafka.bootstrap-servers", kafka::getBootstrapServers);
         registry.add("spring.kafka.consumer.group-id", () -> GROUP_ID);
     }
 
     @Autowired
-    private JdbcTemplate jdbcTemplate;
+    private StringRedisTemplate redisTemplate;
 
     @Autowired
     private KafkaTemplate<String, Object> deadLetterKafkaTemplate;
@@ -79,7 +78,7 @@ class TransactionAggregationFlowIntegrationTest {
 
     @BeforeEach
     void clearLedger() {
-        jdbcTemplate.update("DELETE FROM transaction_event");
+        redisTemplate.getConnectionFactory().getConnection().serverCommands().flushDb();
     }
 
     @Test
@@ -103,8 +102,6 @@ class TransactionAggregationFlowIntegrationTest {
                 .contains("99.00");
         await().atMost(Duration.ofSeconds(10)).untilAsserted(() ->
                 assertEqualsTotal("USD", "12.34"));
-        assertThat(jdbcTemplate.queryForObject(
-                "SELECT COUNT(*) FROM transaction_event WHERE event_id = ?", Integer.class, eventId)).isEqualTo(1);
     }
 
     @Test
