@@ -48,7 +48,7 @@ Build one Spring Boot service that consumes completed-transaction events from Ka
 ### Aggregate API
 
 - Expose `GET /v1/transactions/aggregate` publicly without requiring authentication.
-- Accept no query parameters in v1. Capture request time once, then read complete UTC minute buckets covering the exact 24-hour interval. The first bucket may include events up to one minute before the exact `window_start_utc`.
+- Accept no query parameters in v1. Capture request time once, then read complete UTC minute buckets covering the exact 24-hour interval. The first bucket may include events up to one minute before the exact `window_start_utc`; filter event timestamps at or after `window_end_utc` out of the end bucket.
 - Return UTC RFC 3339 `window_start_utc`, `window_end_utc`, `calculated_at_utc`, `last_updated_utc`, and a `totals` map keyed by currency code. `last_updated_utc` is the UTC ingestion time of the newest included event, or `null` when no event qualifies.
 - Sum integer minor units and serialize totals as plain canonical decimal strings, without exponent notation or unnecessary trailing zeroes. Return an empty map with a successful response when no buckets qualify.
 

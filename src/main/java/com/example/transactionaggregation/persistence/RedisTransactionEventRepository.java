@@ -22,7 +22,7 @@ public class RedisTransactionEventRepository implements TransactionEventReposito
               if old == ARGV[1] then return 0 else return -1 end
             end
             redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[4])
-            redis.call('LPUSH', KEYS[2], ARGV[2] .. '|' .. ARGV[3])
+            redis.call('LPUSH', KEYS[2], ARGV[2] .. '|' .. ARGV[3] .. '|' .. ARGV[6] .. '|' .. ARGV[7])
             redis.call('EXPIRE', KEYS[2], ARGV[4])
             redis.call('SADD', KEYS[3], ARGV[5])
             return 1
@@ -43,7 +43,8 @@ public class RedisTransactionEventRepository implements TransactionEventReposito
         String bucketKey = bucketKey(minute, transaction.currencyCode());
         Long result = redis.execute(INSERT_SCRIPT, java.util.List.of(eventKey, bucketKey, "transaction:currencies"), fingerprint,
                 minorUnits.toString(), Long.toString(ingestedAt.toEpochMilli()), Long.toString(RETENTION.toSeconds()),
-                transaction.currencyCode());
+                transaction.currencyCode(), Long.toString(transaction.eventTimestamp().getEpochSecond()),
+                Integer.toString(transaction.eventTimestamp().getNano()));
         if (result == null || result == 0) return InsertResult.DUPLICATE;
         return result < 0 ? InsertResult.CONFLICT : InsertResult.INSERTED;
     }
@@ -61,9 +62,11 @@ public class RedisTransactionEventRepository implements TransactionEventReposito
                 var entries = redis.opsForList().range(bucketKey(minute, currency), 0, -1);
                 if (entries == null) continue;
                 for (String entry : entries) {
-                    String[] parts = entry.split("\\|", 2);
+                    String[] parts = entry.split("\\|", 4);
                     BigInteger amount = new BigInteger(parts[0]);
                     Instant updatedAt = Instant.ofEpochMilli(Long.parseLong(parts[1]));
+                    Instant eventTimestamp = Instant.ofEpochSecond(Long.parseLong(parts[2]), Integer.parseInt(parts[3]));
+                    if (!eventTimestamp.isBefore(windowEnd)) continue;
                     totals.merge(currency, amount, BigInteger::add);
                     if (lastUpdated[0] == null || updatedAt.isAfter(lastUpdated[0])) lastUpdated[0] = updatedAt;
                 }

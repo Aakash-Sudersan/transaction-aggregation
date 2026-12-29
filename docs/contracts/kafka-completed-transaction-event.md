@@ -21,6 +21,7 @@ The event's logical fields are defined below. The accompanying [JSON Schema](kaf
 - Malformed events or events missing required fields are sent to the dead-letter topic with the original payload and a failure reason. Valid events continue processing.
 - Eligible events are stored in UTC minute buckets in Redis. Transient Redis failures are retried, and the Kafka offset is committed only after the Redis write succeeds.
 - Future-dated events and events already outside the current rolling window are ignored for aggregation.
+- The API excludes events with timestamps at or after its captured `window_end_utc`, including events in that minute bucket.
 - The full minute bucket containing the exact rolling-window start is included by the API, so it may contribute events up to one minute older than that start.
 
 ## Example

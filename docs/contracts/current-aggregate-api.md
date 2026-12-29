@@ -11,7 +11,7 @@ The endpoint is public and does not require authentication. Clients can call it 
 
 The API returns a successful response with an empty `totals` map when no qualifying transactions exist. Totals are calculated by summing integer minor units and serialized as canonical decimal strings.
 
-The response boundaries describe the exact UTC rolling 24-hour interval, but totals are read from complete UTC minute buckets. The bucket containing `window_start_utc` can therefore include events timestamped up to one minute before the exact start.
+The response boundaries describe the exact UTC rolling 24-hour interval, but totals are read from complete UTC minute buckets. The bucket containing `window_start_utc` can therefore include events timestamped up to one minute before the exact start. Event timestamps at or after `window_end_utc` are excluded, including entries in the bucket containing that boundary.
 
 ```json
 {
