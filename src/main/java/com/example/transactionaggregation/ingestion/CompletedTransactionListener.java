@@ -14,7 +14,7 @@ public class CompletedTransactionListener {
         this.handler = handler;
     }
 
-    @KafkaListener(topics = "${app.kafka.completed-topic}")
+    @KafkaListener(topics = "${app.kafka.completed-topic}", concurrency = "${app.kafka.listener.concurrency:1}")
     public void onMessage(CompletedTransactionEvent event) {
         handler.handle(event);
     }

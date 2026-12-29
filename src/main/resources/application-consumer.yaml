@@ -1,0 +1,9 @@
+spring:
+  main:
+    web-application-type: none
+
+app:
+  kafka:
+    listener:
+      enabled: true
+      concurrency: ${KAFKA_CONSUMER_CONCURRENCY:1}

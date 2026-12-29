@@ -1,0 +1,4 @@
+app:
+  kafka:
+    listener:
+      enabled: false
