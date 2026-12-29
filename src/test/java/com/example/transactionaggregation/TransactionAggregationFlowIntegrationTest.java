@@ -12,6 +12,8 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.function.Predicate;
 import java.util.Properties;
+import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
@@ -20,6 +22,9 @@ import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.apache.kafka.clients.admin.AdminClient;
+import org.apache.kafka.clients.admin.AlterConfigOp;
+import org.apache.kafka.clients.admin.ConfigEntry;
+import org.apache.kafka.clients.admin.NewTopic;
 import org.apache.kafka.clients.admin.AdminClientConfig;
 import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.ProducerConfig;
@@ -29,6 +34,7 @@ import org.apache.kafka.common.serialization.ByteArraySerializer;
 import org.apache.kafka.common.serialization.StringDeserializer;
 import org.apache.kafka.common.serialization.StringSerializer;
 import org.apache.kafka.common.TopicPartition;
+import org.apache.kafka.common.config.ConfigResource;
 import org.apache.kafka.common.header.Header;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -99,11 +105,16 @@ class TransactionAggregationFlowIntegrationTest {
         deadLetterKafkaTemplate.send(COMPLETED_TOPIC, event(eventId, eventTimestamp, "99.00"))
                 .get(10, TimeUnit.SECONDS);
 
-        byte[] deadLetterValue = readDeadLetterValue(value ->
+        ConsumerRecord<String, byte[]> conflictingDeadLetter = readDeadLetterRecord(value ->
                 new String(value, StandardCharsets.UTF_8).contains(eventId));
-        assertThat(new String(deadLetterValue, StandardCharsets.UTF_8))
+        assertThat(new String(conflictingDeadLetter.value(), StandardCharsets.UTF_8))
                 .contains(eventId)
                 .contains("99.00");
+        Header conflictReason = conflictingDeadLetter.headers().lastHeader("kafka_dlt-exception-message");
+        assertThat(conflictReason).isNotNull();
+        assertThat(new String(conflictReason.value(), StandardCharsets.UTF_8))
+                .contains("Event ID was reused with different transaction content")
+                .contains(eventId);
         await().atMost(Duration.ofSeconds(10)).untilAsserted(() ->
                 assertEqualsTotal("USD", "12.34"));
     }
@@ -127,6 +138,36 @@ class TransactionAggregationFlowIntegrationTest {
 
         deadLetterKafkaTemplate.send(COMPLETED_TOPIC, original).get(10, TimeUnit.SECONDS);
         await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertEqualsTotal("USD", "7.25"));
+    }
+
+    @Test
+    void deadLetterPublishFailureKeepsSourceRecordRetryableUntilDltRecovers() throws Exception {
+        setDeadLetterMaxMessageBytes("1");
+
+        byte[] malformedPayload = "{not-json-dlt-retry".getBytes(StandardCharsets.UTF_8);
+        Properties producerProperties = new Properties();
+        producerProperties.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, kafka.getBootstrapServers());
+        producerProperties.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class.getName());
+        producerProperties.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, ByteArraySerializer.class.getName());
+        long sourceOffset;
+        try {
+            try (KafkaProducer<String, byte[]> producer = new KafkaProducer<>(producerProperties)) {
+                sourceOffset = producer.send(new ProducerRecord<>(COMPLETED_TOPIC, "dlt-retry", malformedPayload))
+                        .get(10, TimeUnit.SECONDS).offset();
+            }
+
+            Thread.sleep(5_000);
+            assertThat(committedOffset()).isLessThanOrEqualTo(sourceOffset);
+            assertThat(hasDeadLetterValue(value -> java.util.Arrays.equals(value, malformedPayload))).isFalse();
+        } finally {
+            setDeadLetterMaxMessageBytes(null);
+        }
+
+        ConsumerRecord<String, byte[]> recoveredDeadLetter = readDeadLetterRecord(
+                value -> java.util.Arrays.equals(value, malformedPayload));
+        assertThat(recoveredDeadLetter.value()).containsExactly(malformedPayload);
+        await().atMost(Duration.ofSeconds(15)).untilAsserted(() ->
+                assertThat(committedOffset()).isGreaterThan(sourceOffset));
     }
 
     @Test
@@ -179,8 +220,48 @@ class TransactionAggregationFlowIntegrationTest {
         assertThat(response.body()).contains("\"" + currency + "\":\"" + expected + "\"");
     }
 
-    private byte[] readDeadLetterValue(Predicate<byte[]> matches) {
-        return readDeadLetterRecord(matches).value();
+    private void setDeadLetterMaxMessageBytes(String value) throws Exception {
+        Properties properties = new Properties();
+        properties.put(AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG, kafka.getBootstrapServers());
+        ConfigResource resource = new ConfigResource(ConfigResource.Type.TOPIC, DEAD_LETTER_TOPIC);
+        try (AdminClient admin = AdminClient.create(properties)) {
+            if (value != null) {
+                try {
+                    admin.createTopics(List.of(new NewTopic(DEAD_LETTER_TOPIC, 1, (short) 1)
+                            .configs(Map.of("max.message.bytes", value)))).all().get(10, TimeUnit.SECONDS);
+                } catch (java.util.concurrent.ExecutionException exception) {
+                    if (!(exception.getCause() instanceof org.apache.kafka.common.errors.TopicExistsException)) {
+                        throw exception;
+                    }
+                }
+                admin.incrementalAlterConfigs(Map.of(resource, List.of(new AlterConfigOp(
+                        new ConfigEntry("max.message.bytes", value), AlterConfigOp.OpType.SET))))
+                        .all().get(10, TimeUnit.SECONDS);
+            } else {
+                admin.incrementalAlterConfigs(Map.of(resource, List.of(new AlterConfigOp(
+                        new ConfigEntry("max.message.bytes", ""), AlterConfigOp.OpType.DELETE))))
+                        .all().get(10, TimeUnit.SECONDS);
+            }
+        }
+    }
+
+    private boolean hasDeadLetterValue(Predicate<byte[]> matches) {
+        Properties consumerProperties = new Properties();
+        consumerProperties.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, kafka.getBootstrapServers());
+        consumerProperties.put(ConsumerConfig.GROUP_ID_CONFIG, "dlt-check-now-" + UUID.randomUUID());
+        consumerProperties.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "earliest");
+        consumerProperties.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, false);
+        try (KafkaConsumer<String, byte[]> consumer = new KafkaConsumer<>(
+                consumerProperties, new StringDeserializer(), new ByteArrayDeserializer())) {
+            consumer.subscribe(List.of(DEAD_LETTER_TOPIC));
+            Instant deadline = Instant.now().plusSeconds(2);
+            while (Instant.now().isBefore(deadline)) {
+                for (ConsumerRecord<String, byte[]> record : consumer.poll(Duration.ofMillis(250))) {
+                    if (record.value() != null && matches.test(record.value())) return true;
+                }
+            }
+        }
+        return false;
     }
 
     private ConsumerRecord<String, byte[]> readDeadLetterRecord(Predicate<byte[]> matches) {
