@@ -29,9 +29,17 @@ public class RedisTransactionEventRepository implements TransactionEventReposito
             """, Long.class);
 
     private final StringRedisTemplate redis;
+    private final String fixedNamespace;
 
     public RedisTransactionEventRepository(StringRedisTemplate redis) {
         this.redis = redis;
+        this.fixedNamespace = null;
+    }
+
+    /** Creates a repository pinned to an isolated namespace, for replay jobs. */
+    public RedisTransactionEventRepository(StringRedisTemplate redis, String namespace) {
+        this.redis = redis;
+        this.fixedNamespace = namespace;
     }
 
     @Override
@@ -39,12 +47,22 @@ public class RedisTransactionEventRepository implements TransactionEventReposito
         BigInteger minorUnits = transaction.amountMinorUnits();
         String fingerprint = transaction.eventTimestamp() + "|" + transaction.currencyCode() + "|" + minorUnits;
         long minute = transaction.eventTimestamp().truncatedTo(ChronoUnit.MINUTES).getEpochSecond() / 60;
-        String eventKey = "transaction:event:" + transaction.eventId();
-        String bucketKey = bucketKey(minute, transaction.currencyCode());
-        Long result = redis.execute(INSERT_SCRIPT, java.util.List.of(eventKey, bucketKey, "transaction:currencies"), fingerprint,
+        String namespace = namespace();
+        String root = root(namespace);
+        String eventKey = root + ":event:" + transaction.eventId();
+        String bucketKey = bucketKey(namespace, minute, transaction.currencyCode());
+        Long result = redis.execute(INSERT_SCRIPT, java.util.List.of(eventKey, bucketKey, root + ":currencies"), fingerprint,
                 minorUnits.toString(), Long.toString(ingestedAt.toEpochMilli()), Long.toString(RETENTION.toSeconds()),
                 transaction.currencyCode(), Long.toString(transaction.eventTimestamp().getEpochSecond()),
                 Integer.toString(transaction.eventTimestamp().getNano()));
+        if (fixedNamespace == null) {
+            String rebuilding = redis.opsForValue().get("transaction:rebuilding-namespace");
+            if (rebuilding != null && !rebuilding.equals(namespace)) {
+                InsertResult mirrored = new RedisTransactionEventRepository(redis, rebuilding)
+                        .insertIfAbsent(transaction, ingestedAt);
+                if (mirrored == InsertResult.CONFLICT) return InsertResult.CONFLICT;
+            }
+        }
         if (result == null || result == 0) return InsertResult.DUPLICATE;
         return result < 0 ? InsertResult.CONFLICT : InsertResult.INSERTED;
     }
@@ -55,11 +73,12 @@ public class RedisTransactionEventRepository implements TransactionEventReposito
         long lastMinute = windowEnd.truncatedTo(ChronoUnit.MINUTES).getEpochSecond() / 60;
         Map<String, BigInteger> totals = new LinkedHashMap<>();
         Instant[] lastUpdated = {null};
-        var currencies = redis.opsForSet().members("transaction:currencies");
+        String namespace = namespace();
+        var currencies = redis.opsForSet().members(root(namespace) + ":currencies");
         if (currencies == null || currencies.isEmpty()) return new AggregateTotals(totals, null);
         for (long minute = firstMinute; minute <= lastMinute; minute++) {
             for (String currency : currencies) {
-                var entries = redis.opsForList().range(bucketKey(minute, currency), 0, -1);
+                var entries = redis.opsForList().range(bucketKey(namespace, minute, currency), 0, -1);
                 if (entries == null) continue;
                 for (String entry : entries) {
                     String[] parts = entry.split("\\|", 4);
@@ -75,7 +94,17 @@ public class RedisTransactionEventRepository implements TransactionEventReposito
         return new AggregateTotals(totals, lastUpdated[0]);
     }
 
-    private static String bucketKey(long minute, String currency) {
-        return "transaction:minute:" + minute + ":" + currency;
+    private String namespace() {
+        if (fixedNamespace != null) return fixedNamespace;
+        String active = redis.opsForValue().get("transaction:active-namespace");
+        return active == null ? "active" : active;
+    }
+
+    private static String root(String namespace) {
+        return "transaction:namespace:" + namespace;
+    }
+
+    private static String bucketKey(String namespace, long minute, String currency) {
+        return root(namespace) + ":minute:" + minute + ":" + currency;
     }
 }

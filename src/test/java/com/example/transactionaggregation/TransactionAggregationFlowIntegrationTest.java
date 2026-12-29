@@ -18,6 +18,7 @@ import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
 import com.example.transactionaggregation.ingestion.CompletedTransactionEvent;
+import com.example.transactionaggregation.ingestion.KafkaAggregateRebuilder;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
@@ -83,6 +84,9 @@ class TransactionAggregationFlowIntegrationTest {
     @Autowired
     private KafkaTemplate<String, Object> deadLetterKafkaTemplate;
 
+    @Autowired
+    private KafkaAggregateRebuilder rebuilder;
+
     @LocalServerPort
     private int port;
 
@@ -117,6 +121,20 @@ class TransactionAggregationFlowIntegrationTest {
                 .contains(eventId);
         await().atMost(Duration.ofSeconds(10)).untilAsserted(() ->
                 assertEqualsTotal("USD", "12.34"));
+    }
+
+    @Test
+    void rebuildReplaysWindowIntoReadyNamespaceAndPromotesItForServing() throws Exception {
+        String id = "rebuild-" + UUID.randomUUID();
+        deadLetterKafkaTemplate.send(COMPLETED_TOPIC, event(id, Instant.now().minusSeconds(4), "8.19"))
+                .get(10, TimeUnit.SECONDS);
+
+        String namespace = rebuilder.rebuild();
+
+        assertThat(redisTemplate.opsForValue().get("transaction:namespace:" + namespace + ":ready"))
+                .isEqualTo("true");
+        assertThat(redisTemplate.opsForValue().get("transaction:active-namespace")).isEqualTo(namespace);
+        assertEqualsTotal("USD", "8.19");
     }
 
     @Test
