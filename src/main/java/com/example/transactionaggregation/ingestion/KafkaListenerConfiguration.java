@@ -46,6 +46,7 @@ public class KafkaListenerConfiguration {
         DeadLetterPublishingRecoverer recoverer = new DeadLetterPublishingRecoverer(
                 deadLetterKafkaTemplate,
                 (record, exception) -> new TopicPartition(record.topic() + ".DLT", -1));
+        recoverer.setFailIfSendResultIsError(true);
         FixedBackOff deadLetterBackOff = new FixedBackOff(1_000L, 3L);
         DefaultErrorHandler errorHandler = new DefaultErrorHandler(recoverer, deadLetterBackOff);
         errorHandler.setBackOffFunction((record, exception) -> hasCause(exception, DataAccessException.class)

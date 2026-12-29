@@ -29,6 +29,7 @@ import org.apache.kafka.common.serialization.ByteArraySerializer;
 import org.apache.kafka.common.serialization.StringDeserializer;
 import org.apache.kafka.common.serialization.StringSerializer;
 import org.apache.kafka.common.TopicPartition;
+import org.apache.kafka.common.header.Header;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -140,8 +141,32 @@ class TransactionAggregationFlowIntegrationTest {
                     .get(10, TimeUnit.SECONDS);
         }
 
-        assertThat(readDeadLetterValue(value -> java.util.Arrays.equals(value, malformedPayload)))
-                .containsExactly(malformedPayload);
+        ConsumerRecord<String, byte[]> deadLetter = readDeadLetterRecord(
+                value -> java.util.Arrays.equals(value, malformedPayload));
+        assertThat(deadLetter.value()).containsExactly(malformedPayload);
+        Header failureReason = deadLetter.headers().lastHeader("kafka_dlt-exception-message");
+        assertThat(failureReason).isNotNull();
+        assertThat(new String(failureReason.value(), StandardCharsets.UTF_8)).isNotBlank();
+
+        byte[] incompletePayload = ("{\"event_id\":\"incomplete-" + UUID.randomUUID()
+                + "\",\"currency\":\"USD\",\"amount\":\"4.00\"}")
+                .getBytes(StandardCharsets.UTF_8);
+        try (KafkaProducer<String, byte[]> producer = new KafkaProducer<>(producerProperties)) {
+            producer.send(new ProducerRecord<>(COMPLETED_TOPIC, "incomplete-payload", incompletePayload))
+                    .get(10, TimeUnit.SECONDS);
+        }
+        ConsumerRecord<String, byte[]> incompleteDeadLetter = readDeadLetterRecord(
+                value -> java.util.Arrays.equals(value, incompletePayload));
+        assertThat(incompleteDeadLetter.value()).containsExactly(incompletePayload);
+        Header incompleteReason = incompleteDeadLetter.headers().lastHeader("kafka_dlt-exception-message");
+        assertThat(incompleteReason).isNotNull();
+        assertThat(new String(incompleteReason.value(), StandardCharsets.UTF_8))
+                .contains("Event timestamp is required");
+
+        String validEventId = "after-malformed-" + UUID.randomUUID();
+        deadLetterKafkaTemplate.send(COMPLETED_TOPIC,
+                event(validEventId, Instant.now().minusSeconds(5), "3.50")).get(10, TimeUnit.SECONDS);
+        await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> assertEqualsTotal("USD", "3.50"));
     }
 
     private void assertEqualsTotal(String currency, String expected) throws Exception {
@@ -155,6 +180,10 @@ class TransactionAggregationFlowIntegrationTest {
     }
 
     private byte[] readDeadLetterValue(Predicate<byte[]> matches) {
+        return readDeadLetterRecord(matches).value();
+    }
+
+    private ConsumerRecord<String, byte[]> readDeadLetterRecord(Predicate<byte[]> matches) {
         Properties consumerProperties = new Properties();
         consumerProperties.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, kafka.getBootstrapServers());
         consumerProperties.put(ConsumerConfig.GROUP_ID_CONFIG, "dlt-check-" + UUID.randomUUID());
@@ -167,7 +196,7 @@ class TransactionAggregationFlowIntegrationTest {
             while (Instant.now().isBefore(deadline)) {
                 for (ConsumerRecord<String, byte[]> record : consumer.poll(Duration.ofMillis(250))) {
                     if (record.value() != null && matches.test(record.value())) {
-                        return record.value();
+                        return record;
                     }
                 }
             }
