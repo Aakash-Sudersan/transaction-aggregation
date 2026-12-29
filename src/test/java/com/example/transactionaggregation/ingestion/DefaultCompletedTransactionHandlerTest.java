@@ -92,6 +92,14 @@ class DefaultCompletedTransactionHandlerTest {
         assertEquals(0, repository.insertCount);
     }
 
+    @Test
+    void acceptsRedundantTrailingZeroesAtTheCurrencyPrecision() {
+        handler.handle(event("txn-trailing-zeroes", "2026-12-24T11:00:00Z", "12.3400"));
+
+        assertEquals(1, repository.insertCount);
+        assertEquals("1234", repository.lastTransaction.amountMinorUnits().toString());
+    }
+
     private static CompletedTransactionEvent event(String id, String timestamp, String amount) {
         return new CompletedTransactionEvent(
                 id,

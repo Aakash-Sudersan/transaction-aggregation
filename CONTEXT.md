@@ -6,24 +6,21 @@ Provide a public API, with no authentication required, that returns the sum of c
 
 ## Agreed Behavior
 
-- The window is UTC, inclusive at its start and exclusive at request time.
+- The exact rolling window is UTC, inclusive at its start and exclusive at request time. Aggregation reads complete UTC minute buckets, so the bucket containing `window_start_utc` may include events up to one minute before that exact instant.
 - Include late events while their event timestamps remain inside the current window. Ignore future-dated and already-expired events.
 - Consume completed transactions only. Refunds and reversals are out of scope.
 - Count an event ID once. Ignore redelivery of identical transaction content; quarantine reuse of an ID with conflicting content.
-- Preserve exact positive decimal amounts with `BigDecimal`; do not round or impose currency-specific scale validation in this service.
+- Accept positive amounts only when exactly representable at the ISO 4217 currency's minor-unit precision. Convert accepted values to integer minor units without rounding; permit redundant trailing zeroes in the input.
 - Return an empty totals map when the window contains no events. Do not convert currencies.
 
 ## Initial Architecture
 
 - Build the service with Spring Boot 4.2.0 and Java 21, using Maven.
-- Consume Kafka events into a relational event table with a unique event ID.
-- Calculate currency totals from the event table on each API request.
-- Use a dead-letter topic for malformed events and conflicting event IDs. Retry transient database failures and commit Kafka offsets only after successful database writes.
+- Consume eligible Kafka events into Redis UTC minute buckets with event-ID deduplication.
+- Calculate currency totals from relevant Redis buckets on each API request.
+- Use a dead-letter topic for malformed events and conflicting event IDs. Retry transient Redis failures and commit Kafka offsets only after successful Redis writes.
 - Expose the aggregate API publicly without authentication.
-- If the database is unavailable, return `503 Service Unavailable` with a machine-readable error instead of stale totals.
-- Assume the relational database recovers with all committed event rows after an outage. Resume Kafka consumption from committed offsets; database-loss recovery and Kafka replay/backfill are deferred.
-- Prefer the organization's existing relational database. If this is greenfield, PostgreSQL is the recommended database default.
-- Recommended initial retention: keep event rows for 48 hours after event time, giving a 24-hour operational buffer beyond the aggregation window.
+- Redis bucket and deduplication entries expire after 48 hours.
 - Recommended deployment: one service for the API and Kafka consumer at first, with clear component boundaries so they can be split or scaled independently if needed.
 
 ## Initial Targets
@@ -38,6 +35,6 @@ These are planning assumptions to revisit with observed traffic. Pre-aggregation
 ## Deferred Platform Details
 
 - Confirm whether an existing organization stack or producer schema governs the implementation.
-- Select the concrete database product and hosting environment from available platform standards.
+- Select the Redis hosting environment from available platform standards.
 - Use the platform's standard Kafka dead-letter retention and manual repair/replay process.
 - Define the complete API error-body schema and the exact dead-letter envelope during implementation.

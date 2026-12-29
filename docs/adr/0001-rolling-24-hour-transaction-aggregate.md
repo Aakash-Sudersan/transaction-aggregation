@@ -10,14 +10,14 @@ The service consumes Kafka events for completed transactions and exposes the agg
 ## Decision
 
 - Calculate a rolling window from the API request time back 24 hours.
-- Use UTC timestamps. Include events at the window start and exclude events at the request time. Ignore future-dated events.
+- Use UTC timestamps. The exact window starts 24 hours before the request time and excludes events at request time. Aggregation uses complete minute buckets, so the first bucket can include events timestamped up to one minute before the exact window start. Ignore future-dated events.
 - Require event timestamps to be ISO 8601 values with an explicit timezone, normalized to UTC by the service.
 - Include late-arriving events when their event timestamps fall inside the current window.
 - Consume completed transactions only. Refunds and reversals are out of scope.
 - Count each stable event ID once, including Kafka redeliveries.
-- Require a positive transaction amount and an uppercase ISO 4217 currency code. Use `BigDecimal` for exact decimal arithmetic.
-- Accept the producer's exact decimal amount without rounding or currency-specific fractional-place validation.
-- Send malformed events, missing-field events, and conflicting event-ID reuse to a dead-letter topic with the original payload and failure reason. Retry transient database failures while continuing to process valid events.
+- Require a positive transaction amount and an uppercase ISO 4217 currency code. Validate that the amount is exactly representable at that currency's ISO 4217 minor-unit precision; redundant trailing zeroes are allowed.
+- Convert accepted amounts to integer minor units without rounding and serialize totals as canonical decimal strings.
+- Send malformed events, missing-field events, and conflicting event-ID reuse to a dead-letter topic with the original payload and failure reason. Retry transient Redis failures while continuing to process valid events.
 - Do not convert between currencies.
 - Expose only the current rolling 24-hour aggregate in the first version.
 - Expose the API publicly without requiring authentication.
