@@ -11,6 +11,7 @@ import org.apache.kafka.common.serialization.StringSerializer;
 import org.springframework.boot.kafka.autoconfigure.KafkaProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.dao.DataAccessException;
 import org.springframework.kafka.core.DefaultKafkaProducerFactory;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.core.ProducerFactory;
@@ -45,9 +46,20 @@ public class KafkaListenerConfiguration {
         DeadLetterPublishingRecoverer recoverer = new DeadLetterPublishingRecoverer(
                 deadLetterKafkaTemplate,
                 (record, exception) -> new TopicPartition(record.topic() + ".DLT", -1));
-        DefaultErrorHandler errorHandler = new DefaultErrorHandler(recoverer, new FixedBackOff(1_000L, 3L));
+        FixedBackOff deadLetterBackOff = new FixedBackOff(1_000L, 3L);
+        DefaultErrorHandler errorHandler = new DefaultErrorHandler(recoverer, deadLetterBackOff);
+        errorHandler.setBackOffFunction((record, exception) -> hasCause(exception, DataAccessException.class)
+                ? new FixedBackOff(1_000L, FixedBackOff.UNLIMITED_ATTEMPTS)
+                : deadLetterBackOff);
         errorHandler.addNotRetryableExceptions(InvalidTransactionEventException.class, ConflictingTransactionException.class);
         return errorHandler;
+    }
+
+    private static boolean hasCause(Throwable exception, Class<? extends Throwable> type) {
+        for (Throwable cause = exception; cause != null; cause = cause.getCause()) {
+            if (type.isInstance(cause)) return true;
+        }
+        return false;
     }
 
     @Bean

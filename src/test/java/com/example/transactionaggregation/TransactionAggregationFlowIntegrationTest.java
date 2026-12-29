@@ -19,6 +19,8 @@ import com.example.transactionaggregation.ingestion.CompletedTransactionEvent;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
+import org.apache.kafka.clients.admin.AdminClient;
+import org.apache.kafka.clients.admin.AdminClientConfig;
 import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.clients.producer.ProducerRecord;
@@ -26,6 +28,7 @@ import org.apache.kafka.common.serialization.ByteArrayDeserializer;
 import org.apache.kafka.common.serialization.ByteArraySerializer;
 import org.apache.kafka.common.serialization.StringDeserializer;
 import org.apache.kafka.common.serialization.StringSerializer;
+import org.apache.kafka.common.TopicPartition;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -105,6 +108,27 @@ class TransactionAggregationFlowIntegrationTest {
     }
 
     @Test
+    void redisFailureLeavesKafkaOffsetUncommittedAndRetryUpdatesExactlyOnce() throws Exception {
+        String eventId = "retry-" + UUID.randomUUID();
+        CompletedTransactionEvent original = event(eventId, Instant.now().minusSeconds(5), "7.25");
+
+        redis.stop();
+        long sourceOffset = deadLetterKafkaTemplate.send(COMPLETED_TOPIC, original)
+                .get(10, TimeUnit.SECONDS).getRecordMetadata().offset();
+        Thread.sleep(3_000);
+        assertThat(committedOffset()).isLessThanOrEqualTo(sourceOffset);
+
+        redis.start();
+        await().atMost(Duration.ofSeconds(20)).untilAsserted(() -> {
+            assertEqualsTotal("USD", "7.25");
+            assertThat(committedOffset()).isGreaterThan(sourceOffset);
+        });
+
+        deadLetterKafkaTemplate.send(COMPLETED_TOPIC, original).get(10, TimeUnit.SECONDS);
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertEqualsTotal("USD", "7.25"));
+    }
+
+    @Test
     void malformedKafkaPayloadIsDeadLetteredWithItsOriginalBytes() throws Exception {
         byte[] malformedPayload = "{not-json".getBytes(StandardCharsets.UTF_8);
         Properties producerProperties = new Properties();
@@ -149,6 +173,16 @@ class TransactionAggregationFlowIntegrationTest {
             }
         }
         throw new AssertionError("No dead-letter record was received within 15 seconds");
+    }
+
+    private long committedOffset() throws Exception {
+        Properties properties = new Properties();
+        properties.put(AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG, kafka.getBootstrapServers());
+        try (AdminClient admin = AdminClient.create(properties)) {
+            var offsets = admin.listConsumerGroupOffsets(GROUP_ID).partitionsToOffsetAndMetadata().get(5, TimeUnit.SECONDS);
+            return offsets.getOrDefault(new TopicPartition(COMPLETED_TOPIC, 0),
+                    new org.apache.kafka.clients.consumer.OffsetAndMetadata(0L)).offset();
+        }
     }
 
     private static CompletedTransactionEvent event(String eventId, Instant timestamp, String amount) {
