@@ -18,8 +18,8 @@ For example, `123.000` JPY, `123.4500` USD, and `123.456` KWD are accepted. `123
 ## Processing Rules
 
 - The topic contains completed transactions only. Refunds and reversals are out of scope.
-- While the original event’s Redis bucket is retained, an eligible delivery with the same ID, UTC timestamp, currency, and amount in minor units is a duplicate and leaves the total and ingestion timestamp unchanged. Equivalent timezone offsets and redundant amount zeroes compare equal.
-- While the original event’s Redis bucket is retained, an eligible delivery that reuses its ID with different transaction content is sent to the dead-letter topic.
+- For 48 hours from the original event timestamp, rounded up to a millisecond, Redis retains the event ID. An eligible delivery with the same ID, UTC timestamp, currency, and amount in minor units is a duplicate and leaves the total, ingestion timestamp, and marker expiry unchanged. Equivalent timezone offsets and redundant amount zeroes compare equal.
+- While the event ID is retained, an eligible delivery that reuses it with different transaction content is sent to the dead-letter topic, including after the original aggregate bucket expires.
 - Payloads that fail deserialization, such as malformed JSON, are sent to the dead-letter topic with their original bytes and a failure reason.
 - Events that deserialize successfully and are then rejected, including events with missing required fields or invalid amounts, are sent to the dead-letter topic with the reserialized event and a failure reason. Reserialization can change the JSON representation of amounts and timestamps. Issue 03 tracks preservation of the original bytes for these events. Valid events continue processing.
 - Redis write failures reach the existing Kafka error handler, which retries transient failures under the current backoff and sends exhausted failures to the DLT. Issue 02 tracks Redis-specific retry and offset hardening.

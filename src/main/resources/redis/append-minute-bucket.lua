@@ -1,8 +1,18 @@
-local currency, amount, ingested_at, offset, expires_at, fingerprint = unpack(ARGV)
+local currency, amount, ingested_at, offset, bucket_expires_at, marker_expires_at, fingerprint = unpack(ARGV)
+
+local function valid_expiry(value)
+    -- Redis expects integer milliseconds and Lua must be able to compare them exactly.
+    return value and string.match(value, '^[1-9]%d*$') and tonumber(value) <= 9007199254740991
+end
+
+if not valid_expiry(bucket_expires_at) or not valid_expiry(marker_expires_at)
+        or tonumber(marker_expires_at) <= tonumber(bucket_expires_at) then
+    return redis.error_reply('ERR Invalid aggregate expiry')
+end
 
 local now = redis.call('TIME')
 local now_millis = now[1] * 1000 + math.floor(now[2] / 1000)
-if tonumber(expires_at) <= now_millis then
+if tonumber(bucket_expires_at) <= now_millis then
     return 0
 end
 
@@ -49,7 +59,7 @@ for length = 1, #offset do
     fields[length] = currency .. ':' .. string.sub(offset, 1, length)
 end
 
--- Read and compute both updates before mutating either hash.
+-- GET, HGET and HMGET check the marker and hash types before any write.
 local total = accumulate(redis.call('HGET', KEYS[1], currency))
 local previous = redis.call('HMGET', KEYS[2], unpack(fields))
 local updates = {}
@@ -58,11 +68,20 @@ for i, field in ipairs(fields) do
     updates[#updates + 1] = accumulate(previous[i])
 end
 
--- All reads and computations precede the first write. Redis scripts do not roll back runtime errors.
-redis.call('HSET', KEYS[1], currency, total)
-redis.call('HSET', KEYS[2], unpack(updates))
--- Fixed bucket expiry. The reader must retry if its read spans a UTC minute turnover.
-redis.call('PEXPIREAT', KEYS[1], expires_at)
-redis.call('PEXPIREAT', KEYS[2], expires_at)
-redis.call('SET', KEYS[3], fingerprint, 'PXAT', expires_at)
+-- Redis scripts do not roll back runtime errors. Check each exact write before mutating anything.
+local writes = {
+    {'HSET', KEYS[1], currency, total},
+    {'HSET', KEYS[2], unpack(updates)},
+    {'PEXPIREAT', KEYS[1], bucket_expires_at},
+    {'PEXPIREAT', KEYS[2], bucket_expires_at},
+    {'SET', KEYS[3], fingerprint, 'PXAT', marker_expires_at},
+}
+for _, write in ipairs(writes) do
+    if not redis.acl_check_cmd(unpack(write)) then
+        return redis.error_reply('NOPERM Aggregate write denied for ' .. write[1])
+    end
+end
+for _, write in ipairs(writes) do
+    redis.call(unpack(write))
+end
 return 1

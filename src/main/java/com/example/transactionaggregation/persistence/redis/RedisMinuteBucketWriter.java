@@ -1,6 +1,7 @@
 package com.example.transactionaggregation.persistence.redis;
 
 import java.math.BigInteger;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.List;
@@ -14,6 +15,7 @@ import org.springframework.stereotype.Component;
 /** Redis writer for validated transactions. See README.md for the Redis storage contract. */
 @Component
 public final class RedisMinuteBucketWriter {
+    private static final Duration MARKER_RETENTION = Duration.ofHours(48);
     private static final DefaultRedisScript<Long> APPEND = new DefaultRedisScript<>();
 
     static {
@@ -28,24 +30,27 @@ public final class RedisMinuteBucketWriter {
     }
 
     /**
-     * Applies an eligible event once while its bucket is retained.
+     * Applies an eligible event once while its event marker is retained.
      * Callers must supply validated fields and a positive amount in minor units.
      */
     public AppendResult append(String eventId, Instant eventTimestamp, String currencyCode,
-                          BigInteger minorUnits, Instant ingestedAt) {
+                               BigInteger minorUnits, Instant ingestedAt) {
         if (eventTimestamp.isBefore(ingestedAt.minus(RedisMinuteBucket.WINDOW)) || !eventTimestamp.isBefore(ingestedAt)) {
             return AppendResult.SKIPPED;
         }
 
         Instant minute = eventTimestamp.truncatedTo(ChronoUnit.MINUTES);
-        long expiresAt = minute.plus(1, ChronoUnit.MINUTES).plus(RedisMinuteBucket.WINDOW).toEpochMilli();
+        long bucketExpiresAt = minute.plus(1, ChronoUnit.MINUTES).plus(RedisMinuteBucket.WINDOW).toEpochMilli();
+        // Round up to Redis's millisecond precision so the marker lasts at least 48 hours.
+        long markerExpiresAt = eventTimestamp.plus(MARKER_RETENTION).plusNanos(999_999).toEpochMilli();
         String amount = minorUnits.toString();
         String fingerprint = RedisMinuteBucket.encodeTimestamp(eventTimestamp) + "|" + currencyCode + "|" + amount;
         Long result = redis.execute(APPEND,
                 List.of(RedisMinuteBucket.summaryKey(minute), RedisMinuteBucket.prefixKey(minute),
                         "transaction:aggregate:v1:event:" + eventId),
                 currencyCode, amount, RedisMinuteBucket.encodeTimestamp(ingestedAt),
-                RedisMinuteBucket.offset(minute, eventTimestamp), Long.toString(expiresAt), fingerprint);
+                RedisMinuteBucket.offset(minute, eventTimestamp), Long.toString(bucketExpiresAt),
+                Long.toString(markerExpiresAt), fingerprint);
         return switch (Math.toIntExact(Objects.requireNonNull(result, "Redis did not return a write result"))) {
             case 0 -> AppendResult.SKIPPED;
             case 1 -> AppendResult.INSERTED;

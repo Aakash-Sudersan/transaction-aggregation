@@ -2,8 +2,9 @@
 
 ## Runtime configuration
 
-Kafka ingestion writes to Redis and the aggregate endpoint reads Redis. Configure a standalone
-Redis primary with Spring Boot’s `SPRING_DATA_REDIS_HOST` and `SPRING_DATA_REDIS_PORT` settings
+Kafka ingestion writes to Redis and the aggregate endpoint reads Redis. Use Redis 7.0 or newer
+for the [Lua ACL check API](https://redis.io/docs/latest/develop/interact/programmability/lua-api/).
+Configure a standalone Redis primary with Spring Boot’s `SPRING_DATA_REDIS_HOST` and `SPRING_DATA_REDIS_PORT` settings
 (defaults `localhost:6379`) or `SPRING_DATA_REDIS_URL`. Spring Boot’s Redis credentials and TLS
 settings also apply. The default application connect and command timeouts are both two seconds.
 Route all reads and writes to the same primary and keep application and Redis clocks aligned.
@@ -24,8 +25,11 @@ accepts validated fields. It returns `SKIPPED` for events outside `[ingestedAt -
 or buckets past their Redis expiry. The script compares the eligible event’s canonical UTC
 timestamp, currency, and integer minor units against its event marker. A matching marker returns
 `DUPLICATE`, a different marker returns `CONFLICT`, and a new marker and its bucket updates return
-`INSERTED`. A duplicate leaves totals, ingestion times, and expiry unchanged. The marker and
-bucket changes run in one Redis script. Redis failures propagate to the existing Kafka error handler.
+`INSERTED`. Duplicate and conflicting deliveries leave totals, ingestion times, and expiry
+unchanged. The marker and bucket changes run in one Redis script. Before the first mutation,
+the script validates the expiry arguments, checks key types via its reads, and checks the ACL
+for every write using the exact command and arguments. Redis failures propagate to the existing
+Kafka error handler.
 
 For the UTC epoch minute `m` containing the event timestamp, the script uses these keys.
 
@@ -42,12 +46,18 @@ add `Instant.MIN.getEpochSecond()` back to the seconds. The writer adds amounts 
 integers without converting the total to a Redis or Lua number.
 
 The offset is nanoseconds since the start of the minute, padded to 11 digits. Each write updates
-every nonempty prefix of that offset, so multiple events can share one field. Both hashes and
-the event marker expire at minute start plus 24 hours and one minute. Late events use the same
-fixed expiry. The marker
-protects an event for as long as either hash can affect a read. There are up to two hashes per
-retained minute and one marker per retained event. Prefix storage grows with the number of distinct
-event offsets per currency, with up to 11 new fields per inserted event.
+every nonempty prefix of that offset, so multiple events can share one field. Both hashes expire
+at minute start plus 24 hours and one minute. Late events use the same fixed bucket expiry.
+Each marker expires 48 hours after the original event timestamp, rounded up to a millisecond.
+This continues to detect conflicting reuse after the original bucket expires. The previous JDBC
+retention job deleted rows with event timestamps strictly earlier than the cleanup clock minus
+48 hours. It ran on a fixed delay of one hour by default after the previous run completed, so
+an ID could remain reserved until the next cleanup pass. Redis uses a bounded absolute expiry
+without the cleanup scheduling delay.
+
+There are up to two hashes per retained minute and one marker per retained event. Prefix storage
+grows with the number of distinct event offsets per currency, with up to 11 new fields per
+inserted event.
 
 ## Rolling reads
 
@@ -94,15 +104,17 @@ a pipeline. The table shows `MEMORY USAGE` for the hashes and a sample of 100 ev
 | One minute at the provisional burst rate | 69,600 | 485,870 | 35,538,710 | 494 |
 
 Each sampled marker reported 132 bytes. Redis `used_memory` rose by 55.8 MB for the full sample.
-A rough extrapolation of key measurements is 0.76 GiB for a day averaging one million events,
-about 0.97 GiB for that day with five average minutes replaced by burst minutes, and about 6.9 GiB
-if every minute were at 116 events per second. Add headroom for expiry and key dictionaries,
+With roughly 24 hours of buckets and 48 hours of markers, estimated key memory is 0.89 GiB at
+one million events per day, 1.09 GiB if five average minutes within the bucket window are replaced
+by burst minutes, and 8.15 GiB if every minute in the retained period is at 116 events per second.
+At one million events per day, the second day of markers costs about 126 MiB in measured key bytes.
+Add headroom for expiry and key dictionaries,
 allocator fragmentation, client buffers, any persistence or replication, and producer variability.
 These estimates depend on the actual timestamp, currency, amount, and ID distributions. The sample
 does not establish RSS at a full retained window, concurrent Kafka and HTTP throughput, latency,
 freshness, or replay and recovery time. Issue 07 tracks those deployment measurements.
 
-Keep the shared expiry for this write seam. Only the end minute needs prefixes for a rolling
+The two hashes use a shared expiry. Only the end minute needs prefixes for a rolling
 read. If measurements warrant shorter retention, prefixes could expire at minute end or
 after a short grace period while summary hashes retain their full window. This saves memory
 across completed minutes. Capacity still needs to cover the active burst minute. Shorter
