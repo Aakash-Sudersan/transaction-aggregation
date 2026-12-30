@@ -13,17 +13,17 @@ The event's logical fields are defined below. The accompanying [JSON Schema](kaf
 | `currency` | string | Required uppercase ISO 4217 currency code with a defined minor-unit precision. |
 | `amount` | string | Required positive decimal value with no exponent notation. The amount must be exactly representable in the currency's minor units. Redundant trailing zeroes are accepted. |
 
-For example, `123.000` JPY, `123.4500` USD, and `123.456` KWD are accepted. `123.01` JPY, `123.451` USD, and `123.4561` KWD exceed the respective currency precisions and are invalid. The service converts accepted amounts to integer minor units without rounding and retains the exact decimal amount for the ledger.
+For example, `123.000` JPY, `123.4500` USD, and `123.456` KWD are accepted. `123.01` JPY, `123.451` USD, and `123.4561` KWD exceed the respective currency precisions and are invalid. The service converts accepted amounts to integer minor units without rounding.
 
 ## Processing Rules
 
 - The topic contains completed transactions only. Refunds and reversals are out of scope.
-- An event with the same ID and identical transaction content as a previously stored event is a duplicate and has no effect on the total.
-- An event that reuses an ID with conflicting transaction content is invalid and is sent to the dead-letter topic.
+- While the original event’s Redis bucket is retained, an eligible delivery with the same ID, UTC timestamp, currency, and amount in minor units is a duplicate and leaves the total and ingestion timestamp unchanged. Equivalent timezone offsets and redundant amount zeroes compare equal.
+- While the original event’s Redis bucket is retained, an eligible delivery that reuses its ID with different transaction content is sent to the dead-letter topic.
 - Payloads that fail deserialization, such as malformed JSON, are sent to the dead-letter topic with their original bytes and a failure reason.
 - Events that deserialize successfully and are then rejected, including events with missing required fields or invalid amounts, are sent to the dead-letter topic with the reserialized event and a failure reason. Reserialization can change the JSON representation of amounts and timestamps. Issue 03 tracks preservation of the original bytes for these events. Valid events continue processing.
-- Transient database failures are retried. The Kafka offset is committed only after the database insert transaction succeeds.
-- Future-dated events and events already outside the current rolling window are ignored for aggregation.
+- Redis write failures reach the existing Kafka error handler, which retries transient failures under the current backoff and sends exhausted failures to the DLT. Issue 02 tracks Redis-specific retry and offset hardening.
+- Ingestion checks the event timestamp against the current 24-hour window before the Redis duplicate check. Events older than the window start or at or after the ingestion time are ignored.
 
 ## Example
 

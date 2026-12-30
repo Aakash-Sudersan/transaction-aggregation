@@ -1,29 +1,53 @@
 # Redis minute bucket storage
 
+## Runtime configuration
+
+Kafka ingestion writes to Redis and the aggregate endpoint reads Redis. Configure a standalone
+Redis primary with Spring Boot’s `SPRING_DATA_REDIS_HOST` and `SPRING_DATA_REDIS_PORT` settings
+(defaults `localhost:6379`) or `SPRING_DATA_REDIS_URL`. Spring Boot’s Redis credentials and TLS
+settings also apply. The default application connect and command timeouts are both two seconds.
+Route all reads and writes to the same primary and keep application and Redis clocks aligned.
+Configure `maxmemory-policy noeviction` and size the primary for the retained keys plus operating
+headroom. Evicting a serving hash could turn a partial aggregate into an apparent success, and
+evicting an event marker could allow double counting.
+
+Flyway still needs PostgreSQL at startup through the existing `DATABASE_*` settings. The JDBC
+repository, `transaction_event` table, and scheduled 48-hour retention cleanup are still present
+until PR 01.5. Kafka ingestion and GET use only Redis for their aggregate data. This cutover starts
+with Redis state and has no historical migration or database fallback. Rebuild and freshness gates
+are tracked separately.
+
+## Writes
+
 `RedisMinuteBucketWriter.append(eventId, eventTimestamp, currencyCode, minorUnits, ingestedAt)`
-accepts validated fields. It skips events outside `[ingestedAt - 24h, ingestedAt)` and buckets past
-their Redis expiry. A successful append applies one delivery. Issue 02 will use the event ID for an
-atomic duplicate/conflict check in the same script as the bucket update. Keep this writer detached
-from Kafka until those retry semantics are available.
+accepts validated fields. It returns `SKIPPED` for events outside `[ingestedAt - 24h, ingestedAt)`
+or buckets past their Redis expiry. The script compares the eligible event’s canonical UTC
+timestamp, currency, and integer minor units against its event marker. A matching marker returns
+`DUPLICATE`, a different marker returns `CONFLICT`, and a new marker and its bucket updates return
+`INSERTED`. A duplicate leaves totals, ingestion times, and expiry unchanged. The marker and
+bucket changes run in one Redis script. Redis failures propagate to the existing Kafka error handler.
 
-For the UTC epoch minute `m` containing the event timestamp, the writer updates two hashes atomically.
+For the UTC epoch minute `m` containing the event timestamp, the script uses these keys.
 
-| Key | Fields |
+| Key | Value |
 | --- | --- |
-| `transaction:aggregate:v1:minute:<m>` | Currency code → whole-minute aggregate |
-| `transaction:aggregate:v1:minute:<m>:prefix` | `<currency>:<offset-prefix>` → aggregate for that prefix |
+| `transaction:aggregate:v1:minute:<m>` | Hash of currency code → whole-minute aggregate |
+| `transaction:aggregate:v1:minute:<m>:prefix` | Hash of `<currency>:<offset-prefix>` → aggregate for that prefix |
+| `transaction:aggregate:v1:event:<event-id>` | String `<encoded event timestamp>\|<currency>\|<minor units>` |
 
-Each value is `<decimal minor-unit total>|<latest ingestion time>`. The ingestion time is 17
+Each hash field value is `<decimal minor-unit total>|<latest ingestion time>`. The ingestion time is 17
 decimal digits for epoch seconds shifted by subtracting Java's `Instant.MIN.getEpochSecond()`,
 followed by 9 decimal digits for nanoseconds. Compare these strings lexicographically. To decode,
 add `Instant.MIN.getEpochSecond()` back to the seconds. The writer adds amounts as decimal
 integers without converting the total to a Redis or Lua number.
 
 The offset is nanoseconds since the start of the minute, padded to 11 digits. Each write updates
-every nonempty prefix of that offset, so multiple events can share one field. Both hashes expire
-at minute start plus 24 hours and one minute, even when a late event updates them. There are at
-most two keys per retained minute. Prefix storage grows with the number of distinct event
-offsets per currency, with up to 11 new fields per delivery.
+every nonempty prefix of that offset, so multiple events can share one field. Both hashes and
+the event marker expire at minute start plus 24 hours and one minute. Late events use the same
+fixed expiry. The marker
+protects an event for as long as either hash can affect a read. There are up to two hashes per
+retained minute and one marker per retained event. Prefix storage grows with the number of distinct
+event offsets per currency, with up to 11 new fields per inserted event.
 
 ## Rolling reads
 
@@ -43,21 +67,40 @@ window end's minute, the reader discards the attempt and captures fresh bounds. 
 required hash can expire during rollover, and a missing hash also represents an empty minute.
 This check assumes a single Redis primary and clocks aligned with Redis for expiry.
 
-The standalone result supplies the nominal UTC bounds, with the window end also serving as the
+The reader supplies the nominal UTC bounds, with the window end also serving as the
 calculation time. Totals are summed as `BigInteger` minor units and returned as canonical decimal
 strings using each currency's precision. The latest included ingestion timestamp is `null` for
 an empty totals map. `RedisAggregateUnavailableException` signals Redis read failure or exhaustion
-of the three-attempt rollover budget and is the input for HTTP 503 handling at cutover.
+of the three-attempt rollover budget and maps to HTTP 503 with `redis_unavailable`.
 
 ## Prefix capacity
 
 In the review measurements on Redis 8.10.3 with uniformly distributed nanosecond offsets and
 ten currencies, the average minute used 6,681 prefix fields and 484,289 bytes (about 665 MiB
-per day at that rate). A burst minute used 530,701 prefix fields and 46,367,337 bytes. Before
-cutover, measure memory with representative event rates, timestamp and currency distributions,
-late arrivals, and replay. Budget for sustained load and bursts. Configure Redis to reject
-writes at the memory limit. A silently evicted serving hash can turn an incomplete aggregate
-into an apparent success.
+per day at that rate). A burst minute used 530,701 prefix fields and 46,367,337 bytes.
+
+PR 01.4 sampled Redis 8.12.2 with `noeviction` using the cutover Lua script. The synthetic workload
+inserted 84,888 unique events with 32-character IDs and 4,238 duplicate deliveries. It used ten
+currencies with 65% USD or EUR, uniformly distributed offsets within each event minute at mixed
+precision (70% milliseconds, 25% microseconds, 5% nanoseconds), and a log-normal distribution of
+positive amounts in minor units. About 10% of events had a simulated delivery delay of 10 seconds
+to five minutes. Events and duplicate deliveries were applied in simulated ingestion order using
+a pipeline. The table shows `MEMORY USAGE` for the hashes and a sample of 100 event markers.
+
+| Event-minute sample | Unique events per minute | Prefix fields | Prefix bytes | Summary bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Daily average rate, mean of 12 minutes | 694 | 6,491 | 478,000 | 473 |
+| One minute at the provisional sustained rate | 6,960 | 58,032 | 4,240,252 | 484 |
+| One minute at the provisional burst rate | 69,600 | 485,870 | 35,538,710 | 494 |
+
+Each sampled marker reported 132 bytes. Redis `used_memory` rose by 55.8 MB for the full sample.
+A rough extrapolation of key measurements is 0.76 GiB for a day averaging one million events,
+about 0.97 GiB for that day with five average minutes replaced by burst minutes, and about 6.9 GiB
+if every minute were at 116 events per second. Add headroom for expiry and key dictionaries,
+allocator fragmentation, client buffers, any persistence or replication, and producer variability.
+These estimates depend on the actual timestamp, currency, amount, and ID distributions. The sample
+does not establish RSS at a full retained window, concurrent Kafka and HTTP throughput, latency,
+freshness, or replay and recovery time. Issue 07 tracks those deployment measurements.
 
 Keep the shared expiry for this write seam. Only the end minute needs prefixes for a rolling
 read. If measurements warrant shorter retention, prefixes could expire at minute end or

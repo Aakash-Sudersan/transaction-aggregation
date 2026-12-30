@@ -1,9 +1,17 @@
-local currency, amount, ingested_at, offset, expires_at = unpack(ARGV)
+local currency, amount, ingested_at, offset, expires_at, fingerprint = unpack(ARGV)
 
 local now = redis.call('TIME')
 local now_millis = now[1] * 1000 + math.floor(now[2] / 1000)
 if tonumber(expires_at) <= now_millis then
     return 0
+end
+
+local stored_fingerprint = redis.call('GET', KEYS[3])
+if stored_fingerprint then
+    if stored_fingerprint == fingerprint then
+        return 2
+    end
+    return 3
 end
 
 -- Redis Lua numbers cannot represent arbitrary monetary totals. Add decimal digits with carry.
@@ -50,9 +58,11 @@ for i, field in ipairs(fields) do
     updates[#updates + 1] = accumulate(previous[i])
 end
 
+-- All reads and computations precede the first write. Redis scripts do not roll back runtime errors.
 redis.call('HSET', KEYS[1], currency, total)
 redis.call('HSET', KEYS[2], unpack(updates))
 -- Fixed bucket expiry. The reader must retry if its read spans a UTC minute turnover.
 redis.call('PEXPIREAT', KEYS[1], expires_at)
 redis.call('PEXPIREAT', KEYS[2], expires_at)
+redis.call('SET', KEYS[3], fingerprint, 'PXAT', expires_at)
 return 1

@@ -251,7 +251,8 @@ class RedisAggregateReaderTest {
     }
 
     private static GenericContainer<?> redisContainer() {
-        return new GenericContainer<>("redis:8-alpine").withExposedPorts(6379);
+        return new GenericContainer<>("redis:8-alpine").withExposedPorts(6379)
+                .withCommand("redis-server", "--maxmemory-policy", "noeviction");
     }
 
     private static RedisStandaloneConfiguration redisConfiguration() {
@@ -259,7 +260,7 @@ class RedisAggregateReaderTest {
     }
 
     private static void append(String id, Instant timestamp, String currency, BigInteger minorUnits, Instant ingestedAt) {
-        assertThat(writer.append(id, timestamp, currency, minorUnits, ingestedAt)).isTrue();
+        assertThat(writer.append(id, timestamp, currency, minorUnits, ingestedAt)).isEqualTo(RedisMinuteBucketWriter.AppendResult.INSERTED);
     }
 
     private static RedisAggregateReader readerAt(Instant end) {

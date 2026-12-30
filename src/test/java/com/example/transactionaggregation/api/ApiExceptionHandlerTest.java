@@ -2,18 +2,18 @@ package com.example.transactionaggregation.api;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
+import com.example.transactionaggregation.persistence.redis.RedisAggregateUnavailableException;
 import org.junit.jupiter.api.Test;
-import org.springframework.dao.DataAccessResourceFailureException;
 
 class ApiExceptionHandlerTest {
     @Test
-    void returnsMachineReadableDatabaseUnavailableError() {
+    void returnsMachineReadableRedisUnavailableError() {
         ApiExceptionHandler handler = new ApiExceptionHandler();
 
-        ApiExceptionHandler.ApiError response = handler.databaseUnavailable(
-                new DataAccessResourceFailureException("database is unavailable"));
+        ApiExceptionHandler.ApiError response = handler.redisUnavailable(
+                new RedisAggregateUnavailableException("redis is unavailable"));
 
-        assertEquals("database_unavailable", response.code());
+        assertEquals("redis_unavailable", response.code());
         assertEquals("Aggregate data is temporarily unavailable", response.message());
     }
 }

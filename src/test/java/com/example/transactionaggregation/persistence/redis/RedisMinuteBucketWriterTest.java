@@ -1,11 +1,16 @@
 package com.example.transactionaggregation.persistence.redis;
 
+import static com.example.transactionaggregation.persistence.redis.RedisMinuteBucketWriter.AppendResult.CONFLICT;
+import static com.example.transactionaggregation.persistence.redis.RedisMinuteBucketWriter.AppendResult.DUPLICATE;
+import static com.example.transactionaggregation.persistence.redis.RedisMinuteBucketWriter.AppendResult.INSERTED;
+import static com.example.transactionaggregation.persistence.redis.RedisMinuteBucketWriter.AppendResult.SKIPPED;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.math.BigInteger;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Callable;
@@ -26,7 +31,8 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 class RedisMinuteBucketWriterTest {
     @Container
     private static final GenericContainer<?> REDIS = new GenericContainer<>("redis:8-alpine")
-            .withExposedPorts(6379);
+            .withExposedPorts(6379)
+            .withCommand("redis-server", "--maxmemory-policy", "noeviction");
 
     private static LettuceConnectionFactory connectionFactory;
     private static StringRedisTemplate redis;
@@ -55,11 +61,11 @@ class RedisMinuteBucketWriterTest {
         Instant earlier = latest.minusNanos(1);
         BigInteger large = new BigInteger("99999999999999999999999999999999999999");
 
-        assertThat(writer.append("usd-1", minute, "USD", large, latest)).isTrue();
+        assertThat(writer.append("usd-1", minute, "USD", large, latest)).isEqualTo(INSERTED);
         assertThat(writer.append("usd-2", minute.plusSeconds(59).plusNanos(999999999), "USD",
-                BigInteger.ONE, earlier)).isTrue();
-        assertThat(writer.append("eur-1", minute, "EUR", BigInteger.TWO, earlier)).isTrue();
-        assertThat(writer.append("usd-next", minute.plusSeconds(60), "USD", BigInteger.TEN, earlier)).isTrue();
+                BigInteger.ONE, earlier)).isEqualTo(INSERTED);
+        assertThat(writer.append("eur-1", minute, "EUR", BigInteger.TWO, earlier)).isEqualTo(INSERTED);
+        assertThat(writer.append("usd-next", minute.plusSeconds(60), "USD", BigInteger.TEN, earlier)).isEqualTo(INSERTED);
 
         Map<Object, Object> amounts = redis.opsForHash().entries(bucket(minute));
         assertThat(amounts).containsOnlyKeys("USD", "EUR");
@@ -76,16 +82,16 @@ class RedisMinuteBucketWriterTest {
         Instant windowEnd = eventTime.plus(24, ChronoUnit.HOURS);
         Instant expiry = minute.plus(1441, ChronoUnit.MINUTES);
 
-        assertThat(writer.append("too-old", eventTime.minusNanos(1), "JPY", BigInteger.ONE, windowEnd)).isFalse();
-        assertThat(writer.append("at-end", windowEnd, "USD", BigInteger.ONE, windowEnd)).isFalse();
-        assertThat(writer.append("future", windowEnd.plusNanos(1), "USD", BigInteger.ONE, windowEnd)).isFalse();
+        assertThat(writer.append("too-old", eventTime.minusNanos(1), "JPY", BigInteger.ONE, windowEnd)).isEqualTo(SKIPPED);
+        assertThat(writer.append("at-end", windowEnd, "USD", BigInteger.ONE, windowEnd)).isEqualTo(SKIPPED);
+        assertThat(writer.append("future", windowEnd.plusNanos(1), "USD", BigInteger.ONE, windowEnd)).isEqualTo(SKIPPED);
         assertThat(redis.hasKey(bucket(minute))).isFalse();
         assertThat(redis.hasKey(bucket(windowEnd))).isFalse();
 
-        assertThat(writer.append("first", eventTime, "JPY", BigInteger.ONE, eventTime.plusSeconds(1))).isTrue();
-        assertThat(writer.append("late", eventTime, "JPY", BigInteger.ONE, windowEnd)).isTrue();
+        assertThat(writer.append("first", eventTime, "JPY", BigInteger.ONE, eventTime.plusSeconds(1))).isEqualTo(INSERTED);
+        assertThat(writer.append("late", eventTime, "JPY", BigInteger.ONE, windowEnd)).isEqualTo(INSERTED);
         assertAggregate((String) redis.opsForHash().get(bucket(minute), "JPY"), BigInteger.TWO, windowEnd);
-        for (String key : List.of(bucket(minute), bucket(minute) + ":prefix")) {
+        for (String key : List.of(bucket(minute), bucket(minute) + ":prefix", marker("first"), marker("late"))) {
             long expectedTtl = expiry.toEpochMilli() - Instant.now().toEpochMilli();
             assertThat(redis.getExpire(key, TimeUnit.MILLISECONDS))
                     .isBetween(expectedTtl - 5000, expectedTtl + 5000);
@@ -93,9 +99,39 @@ class RedisMinuteBucketWriterTest {
 
         Instant expired = recentMinute(1500);
         assertThat(writer.append("expired-replay", expired, "USD", BigInteger.ONE, expired.plusSeconds(1)))
-                .isFalse();
+                .isEqualTo(SKIPPED);
         assertThat(redis.hasKey(bucket(expired))).isFalse();
         assertThat(redis.hasKey(bucket(expired) + ":prefix")).isFalse();
+        assertThat(redis.hasKey(marker("expired-replay"))).isFalse();
+    }
+
+    @Test
+    void anEventIdIsAtomicAcrossConcurrentDeliveriesAndDifferentBuckets() throws Exception {
+        Instant minute = recentMinute(40);
+        Instant ingestedAt = minute.plusSeconds(61);
+        String eventId = "concurrent-redelivery";
+        Callable<RedisMinuteBucketWriter.AppendResult> delivery =
+                () -> writer.append(eventId, minute, "USD", BigInteger.ONE, ingestedAt);
+
+        try (var executor = Executors.newFixedThreadPool(8)) {
+            var results = executor.invokeAll(Collections.nCopies(16, delivery), 20, TimeUnit.SECONDS);
+            var outcomes = new ArrayList<RedisMinuteBucketWriter.AppendResult>();
+            for (var result : results) {
+                outcomes.add(result.get());
+            }
+            assertThat(outcomes).containsOnly(INSERTED, DUPLICATE);
+            assertThat(outcomes).containsOnlyOnce(INSERTED);
+        }
+
+        assertThat(writer.append(eventId, minute, "USD", BigInteger.ONE, ingestedAt.plusSeconds(1)))
+                .isEqualTo(DUPLICATE);
+        assertThat(writer.append(eventId, minute.plusSeconds(60), "USD", BigInteger.ONE, ingestedAt))
+                .isEqualTo(CONFLICT);
+        assertThat(writer.append(eventId, minute, "EUR", BigInteger.ONE, ingestedAt))
+                .isEqualTo(CONFLICT);
+        assertAggregate((String) redis.opsForHash().get(bucket(minute), "USD"), BigInteger.ONE, ingestedAt);
+        assertThat(redis.opsForHash().entries(bucket(minute))).containsOnlyKeys("USD");
+        assertThat(redis.hasKey(bucket(minute.plusSeconds(60)))).isFalse();
     }
 
     @Test
@@ -106,7 +142,7 @@ class RedisMinuteBucketWriterTest {
         Instant includedIngestion = cutoff.plusSeconds(1);
         Instant excludedIngestion = cutoff.plusSeconds(2);
         BigInteger amount = new BigInteger("9223372036854775808");
-        List<Callable<Boolean>> writes = new ArrayList<>();
+        List<Callable<RedisMinuteBucketWriter.AppendResult>> writes = new ArrayList<>();
         for (int i = 0; i < 32; i++) {
             int eventNumber = i;
             writes.add(() -> writer.append("included-" + eventNumber, cutoff.minusNanos(1), "USD",
@@ -119,7 +155,7 @@ class RedisMinuteBucketWriterTest {
         writes.add(() -> writer.append("earlier", minute, "USD", BigInteger.ONE, includedIngestion.minusNanos(1)));
         try (var executor = Executors.newFixedThreadPool(8)) {
             for (var result : executor.invokeAll(writes, 20, TimeUnit.SECONDS)) {
-                assertThat(result.get()).isTrue();
+                assertThat(result.get()).isEqualTo(INSERTED);
             }
         }
 
@@ -167,6 +203,10 @@ class RedisMinuteBucketWriterTest {
 
     private static Instant recentMinute(long minutesAgo) {
         return Instant.now().truncatedTo(ChronoUnit.MINUTES).minus(minutesAgo, ChronoUnit.MINUTES);
+    }
+
+    private static String marker(String eventId) {
+        return "transaction:aggregate:v1:event:" + eventId;
     }
 
     private static String bucket(Instant timestamp) {
