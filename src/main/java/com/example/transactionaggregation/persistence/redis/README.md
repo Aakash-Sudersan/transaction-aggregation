@@ -22,7 +22,8 @@ integers without converting the total to a Redis or Lua number.
 The offset is nanoseconds since the start of the minute, padded to 11 digits. Each write updates
 every nonempty prefix of that offset, so multiple events can share one field. Both hashes expire
 at minute start plus 24 hours and one minute, even when a late event updates them. There are at
-most two keys per retained minute and at most 11 prefix fields added per delivery.
+most two keys per retained minute. Prefix storage grows with the number of distinct event
+offsets per currency, with up to 11 new fields per delivery.
 
 For PR 01.3, batch `HGETALL` for the full minute hashes beginning at the minute containing the
 window start, which intentionally rounds the lower bound down. If the exclusive window end is
@@ -32,5 +33,33 @@ each digit of the end offset, take the preceding digits followed by any smaller 
 prefixes partition all eligible offsets and exclude the end offset itself, even when writes
 occur after the window end was chosen. Sum only the selected fields and take their maximum
 ingestion timestamp along with those of full buckets. Read the upper-minute currency list and
-prefix values in one Redis operation if they must reflect the same write state. The writer
-assumes a single Redis primary and clocks aligned with Redis for expiry.
+prefix values in one Redis operation if they must reflect the same write state.
+
+Use the same captured window throughout each read attempt. Check the UTC minute against the
+serving Redis clock before the first bucket read and after the last, including the upper-minute
+lookup. If either check differs from the captured window end's minute, discard the entire
+attempt. The oldest required hash can expire during rollover, and a missing hash also represents
+an empty minute. Retry with freshly captured bounds and return `503 Service Unavailable` if the
+bounded retry budget is exhausted. Test a read that captures its window just before turnover
+and fetches the oldest bucket after expiry. Verify that the partial result is discarded and the
+retry uses fresh bounds. Also test that repeated rollover exhausts the budget and returns 503.
+This check assumes a single Redis primary and clocks aligned with Redis for expiry.
+
+## Prefix capacity
+
+In the review measurements on Redis 8.10.3 with uniformly distributed nanosecond offsets and
+ten currencies, the average minute used 6,681 prefix fields and 484,289 bytes (about 665 MiB
+per day at that rate). A burst minute used 530,701 prefix fields and 46,367,337 bytes. Before
+cutover, measure memory with representative event rates, timestamp and currency distributions,
+late arrivals, and replay. Budget for sustained load and bursts. Configure Redis to reject
+writes at the memory limit. A silently evicted serving hash can turn an incomplete aggregate
+into an apparent success.
+
+Keep the shared expiry for this write seam. Only the end minute needs prefixes for a rolling
+read. If measurements warrant shorter retention, prefixes could expire at minute end or
+after a short grace period while summary hashes retain their full window. This saves memory
+across completed minutes. Capacity still needs to cover the active burst minute. Shorter
+retention relies on the reader rejecting attempts that span turnover and on the writer using
+the Redis clock to avoid recreating expired prefix hashes during late writes or replay. Verify
+exact upper-bound filtering with concurrent writes at turnover before adopting a separate prefix
+expiry.

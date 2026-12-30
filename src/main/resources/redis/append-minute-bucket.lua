@@ -35,6 +35,7 @@ local function accumulate(previous)
     return add(string.sub(previous, 1, separator - 1), amount) .. '|' .. latest
 end
 
+-- Up to one new field for each offset digit. Shared prefixes reuse fields within a currency.
 local fields = {}
 for length = 1, #offset do
     fields[length] = currency .. ':' .. string.sub(offset, 1, length)
@@ -51,6 +52,7 @@ end
 
 redis.call('HSET', KEYS[1], currency, total)
 redis.call('HSET', KEYS[2], unpack(updates))
+-- Fixed bucket expiry. The reader must retry if its read spans a UTC minute turnover.
 redis.call('PEXPIREAT', KEYS[1], expires_at)
 redis.call('PEXPIREAT', KEYS[2], expires_at)
 return 1
