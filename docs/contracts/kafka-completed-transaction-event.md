@@ -20,7 +20,8 @@ For example, `123.000` JPY, `123.4500` USD, and `123.456` KWD are accepted. `123
 - The topic contains completed transactions only. Refunds and reversals are out of scope.
 - An event with the same ID and identical transaction content as a previously stored event is a duplicate and has no effect on the total.
 - An event that reuses an ID with conflicting transaction content is invalid and is sent to the dead-letter topic.
-- Malformed events, events missing required fields, and events with invalid amounts are sent to the dead-letter topic with the original payload and a failure reason. Valid events continue processing.
+- Payloads that fail deserialization, such as malformed JSON, are sent to the dead-letter topic with their original bytes and a failure reason.
+- Events that deserialize successfully and are then rejected, including events with missing required fields or invalid amounts, are sent to the dead-letter topic with the reserialized event and a failure reason. Reserialization can change the JSON representation of amounts and timestamps. Issue 03 tracks preservation of the original bytes for these events. Valid events continue processing.
 - Transient database failures are retried. The Kafka offset is committed only after the database insert transaction succeeds.
 - Future-dated events and events already outside the current rolling window are ignored for aggregation.
 
