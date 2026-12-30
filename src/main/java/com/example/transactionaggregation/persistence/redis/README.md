@@ -25,25 +25,29 @@ at minute start plus 24 hours and one minute, even when a late event updates the
 most two keys per retained minute. Prefix storage grows with the number of distinct event
 offsets per currency, with up to 11 new fields per delivery.
 
-For PR 01.3, batch `HGETALL` for the full minute hashes beginning at the minute containing the
-window start, which intentionally rounds the lower bound down. If the exclusive window end is
-minute-aligned, stop before that minute. Otherwise, get the currencies in the end minute from
-its summary hash and batch an `HMGET` of the prefix fields strictly below the end offset. For
-each digit of the end offset, take the preceding digits followed by any smaller digit. These
-prefixes partition all eligible offsets and exclude the end offset itself, even when writes
-occur after the window end was chosen. Sum only the selected fields and take their maximum
-ingestion timestamp along with those of full buckets. Read the upper-minute currency list and
-prefix values in one Redis operation if they must reflect the same write state.
+## Rolling reads
 
-Use the same captured window throughout each read attempt. Check the UTC minute against the
-serving Redis clock before the first bucket read and after the last, including the upper-minute
-lookup. If either check differs from the captured window end's minute, discard the entire
-attempt. The oldest required hash can expire during rollover, and a missing hash also represents
-an empty minute. Retry with freshly captured bounds and return `503 Service Unavailable` if the
-bounded retry budget is exhausted. Test a read that captures its window just before turnover
-and fetches the oldest bucket after expiry. Verify that the partial result is discarded and the
-retry uses fresh bounds. Also test that repeated rollover exhausts the budget and returns 503.
+`RedisAggregateReader.currentAggregate()` captures a 24-hour window from its application clock.
+It pipelines `HGETALL` for 1,440 full minute hashes beginning at the minute containing the
+window start, which rounds the lower bound down. If the exclusive window end is minute-aligned,
+the pipeline is the only bucket read. Otherwise, one Lua script reads the end minute's
+currencies from its summary hash and the selected fields from its prefix hash. For each digit
+of the end offset, take the preceding digits followed by any smaller digit. These prefixes
+partition all eligible offsets and exclude the end offset itself, even when writes occur after
+the window end was captured. The script sees both upper-minute hashes in the same write state.
+Full minute reads may observe writes at different points during the pipeline.
+
+The reader checks `TIME` on the serving Redis primary before the pipeline and again after all
+bucket reads, including the upper-minute script. If either UTC minute differs from the captured
+window end's minute, the reader discards the attempt and captures fresh bounds. The oldest
+required hash can expire during rollover, and a missing hash also represents an empty minute.
 This check assumes a single Redis primary and clocks aligned with Redis for expiry.
+
+The standalone result supplies the nominal UTC bounds, with the window end also serving as the
+calculation time. Totals are summed as `BigInteger` minor units and returned as canonical decimal
+strings using each currency's precision. The latest included ingestion timestamp is `null` for
+an empty totals map. `RedisAggregateUnavailableException` signals Redis read failure or exhaustion
+of the three-attempt rollover budget and is the input for HTTP 503 handling at cutover.
 
 ## Prefix capacity
 
