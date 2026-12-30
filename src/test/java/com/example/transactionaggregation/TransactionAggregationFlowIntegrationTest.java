@@ -36,9 +36,9 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
-import org.testcontainers.containers.KafkaContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
+import org.testcontainers.kafka.KafkaContainer;
 import org.testcontainers.postgresql.PostgreSQLContainer;
 import org.testcontainers.utility.DockerImageName;
 
@@ -92,7 +92,8 @@ class TransactionAggregationFlowIntegrationTest {
         await().atMost(Duration.ofSeconds(15)).untilAsserted(() ->
                 assertEqualsTotal("USD", "12.34"));
 
-        deadLetterKafkaTemplate.send(COMPLETED_TOPIC, original).get(10, TimeUnit.SECONDS);
+        deadLetterKafkaTemplate.send(COMPLETED_TOPIC, event(eventId, eventTimestamp, "12.3400"))
+                .get(10, TimeUnit.SECONDS);
         deadLetterKafkaTemplate.send(COMPLETED_TOPIC, event(eventId, eventTimestamp, "99.00"))
                 .get(10, TimeUnit.SECONDS);
 
@@ -105,6 +106,19 @@ class TransactionAggregationFlowIntegrationTest {
                 assertEqualsTotal("USD", "12.34"));
         assertThat(jdbcTemplate.queryForObject(
                 "SELECT COUNT(*) FROM transaction_event WHERE event_id = ?", Integer.class, eventId)).isEqualTo(1);
+    }
+
+    @Test
+    void amountWithExcessMinorUnitPrecisionGoesToDeadLetterTopic() throws Exception {
+        String eventId = "integration-" + UUID.randomUUID();
+        deadLetterKafkaTemplate.send(COMPLETED_TOPIC, event(eventId, Instant.now().minusSeconds(5), "12.345"))
+                .get(10, TimeUnit.SECONDS);
+
+        byte[] deadLetterValue = readDeadLetterValue(value ->
+                new String(value, StandardCharsets.UTF_8).contains(eventId));
+        assertThat(new String(deadLetterValue, StandardCharsets.UTF_8)).contains("12.345");
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM transaction_event WHERE event_id = ?", Integer.class, eventId)).isZero();
     }
 
     @Test

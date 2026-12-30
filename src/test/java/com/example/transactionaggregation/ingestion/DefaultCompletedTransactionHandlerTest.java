@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.OffsetDateTime;
@@ -31,10 +32,12 @@ class DefaultCompletedTransactionHandlerTest {
 
     @Test
     void storesAnEligibleLateArrivingTransaction() {
-        handler.handle(event("txn-1", "2026-12-24T11:00:00Z", "12.34"));
+        handler.handle(event("txn-1", "2026-12-24T11:00:00Z", "12.3400"));
 
         assertEquals(1, repository.insertCount);
         assertEquals("txn-1", repository.lastTransaction.eventId());
+        assertEquals(new BigDecimal("12.3400"), repository.lastTransaction.amount());
+        assertEquals(BigInteger.valueOf(1234), repository.lastTransaction.amountMinorUnits());
         assertEquals(NOW, repository.lastIngestedAt);
     }
 
@@ -81,6 +84,14 @@ class DefaultCompletedTransactionHandlerTest {
     void rejectsMalformedTransactionBeforePersistence() {
         assertThrows(InvalidTransactionEventException.class,
                 () -> handler.handle(event("txn-invalid", "2026-12-24T11:00:00Z", "0")));
+
+        assertEquals(0, repository.insertCount);
+    }
+
+    @Test
+    void rejectsExcessMinorUnitPrecisionBeforePersistence() {
+        assertThrows(InvalidTransactionEventException.class,
+                () -> handler.handle(event("txn-precision", "2026-12-24T11:00:00Z", "12.345")));
 
         assertEquals(0, repository.insertCount);
     }
