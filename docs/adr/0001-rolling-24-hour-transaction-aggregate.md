@@ -1,7 +1,9 @@
 # ADR-0001: Rolling 24-Hour Currency Aggregates
 
-- **Status:** Accepted
+- **Status:** Partially superseded by [ADR 0005](0005-redis-minute-bucket-aggregate.md)
 - **Date:** 2026-12-15
+
+The record below preserves the original decision. See ADR 0005 for current window boundaries, currency precision, persistence, Kafka failure handling, and scaling targets.
 
 ## Context
 

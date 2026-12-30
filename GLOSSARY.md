@@ -28,4 +28,4 @@ A completed transaction received after its **Event timestamp**, but whose timest
 _Avoid_: Late transaction (ambiguous)
 
 **Rolling 24-hour window**:
-The interval from 24 hours before the API request time, inclusive, up to the request time, exclusive, measured in UTC.
+The nominal interval from 24 hours before the API request time, inclusive, up to the request time, exclusive, measured in UTC. Reads include the whole UTC minute containing the start and apply the end boundary exactly.

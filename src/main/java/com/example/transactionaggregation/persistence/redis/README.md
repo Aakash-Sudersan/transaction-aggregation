@@ -12,11 +12,9 @@ Configure `maxmemory-policy noeviction` and size the primary for the retained ke
 headroom. Evicting a serving hash could turn a partial aggregate into an apparent success, and
 evicting an event marker could allow double counting.
 
-Flyway still needs PostgreSQL at startup through the existing `DATABASE_*` settings. The JDBC
-repository, `transaction_event` table, and scheduled 48-hour retention cleanup are still present
-until PR 01.5. Kafka ingestion and GET use only Redis for their aggregate data. This cutover starts
-with Redis state and has no historical migration or database fallback. Rebuild and freshness gates
-are tracked separately.
+Kafka and Redis are the service's infrastructure dependencies. Redis is the sole aggregate store.
+Redis key expiration handles bucket and marker retention. See [ADR 0005](../../../../../../../../docs/adr/0005-redis-minute-bucket-aggregate.md)
+for the cutover and deferred rebuild and freshness work.
 
 ## Writes
 
@@ -49,11 +47,7 @@ The offset is nanoseconds since the start of the minute, padded to 11 digits. Ea
 every nonempty prefix of that offset, so multiple events can share one field. Both hashes expire
 at minute start plus 24 hours and one minute. Late events use the same fixed bucket expiry.
 Each marker expires 48 hours after the original event timestamp, rounded up to a millisecond.
-This continues to detect conflicting reuse after the original bucket expires. The previous JDBC
-retention job deleted rows with event timestamps strictly earlier than the cleanup clock minus
-48 hours. It ran on a fixed delay of one hour by default after the previous run completed, so
-an ID could remain reserved until the next cleanup pass. Redis uses a bounded absolute expiry
-without the cleanup scheduling delay.
+This continues to detect conflicting reuse after the original bucket expires.
 
 There are up to two hashes per retained minute and one marker per retained event. Prefix storage
 grows with the number of distinct event offsets per currency, with up to 11 new fields per
