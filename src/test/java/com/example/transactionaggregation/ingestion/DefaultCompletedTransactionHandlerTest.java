@@ -4,9 +4,13 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.mock;
 
 import java.math.BigInteger;
 import java.time.Instant;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.ZoneOffset;
 import java.nio.charset.StandardCharsets;
 import java.util.Optional;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
@@ -16,6 +20,8 @@ import org.apache.kafka.common.header.internals.RecordHeaders;
 import com.example.transactionaggregation.application.CompletedTransactionMapper;
 import com.example.transactionaggregation.domain.InvalidTransactionEventException;
 import com.example.transactionaggregation.persistence.redis.RedisMinuteBucketWriter;
+import com.example.transactionaggregation.persistence.redis.RedisRebuildCoordination;
+import org.springframework.kafka.core.KafkaAdmin;
 import com.example.transactionaggregation.persistence.redis.RedisMinuteBucketWriter.AppendResult;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -32,24 +38,29 @@ class DefaultCompletedTransactionHandlerTest {
 
     @Mock
     private RedisMinuteBucketWriter writer;
+    @Mock
+    private RedisRebuildCoordination coordination;
     private DefaultCompletedTransactionHandler handler;
+    private KafkaAdmissionPolicy admissionPolicy;
 
     @BeforeEach
     void setUp() {
+        admissionPolicy = new KafkaAdmissionPolicy(mock(KafkaAdmin.class), "completed", "CreateTime",
+                Clock.fixed(NOW, ZoneOffset.UTC), Duration.ofSeconds(5));
         handler = new DefaultCompletedTransactionHandler(
-                new CompletedTransactionMapper(), writer);
+                new CompletedTransactionMapper(), writer, admissionPolicy, coordination);
     }
 
     @Test
     void passesValidatedEventTimeAndCanonicalMinorUnitsToRedis() {
         handler.handle(event("txn-1", LATE.toString(), "12.3400"));
 
-        verify(writer).appendActive("txn-1", LATE, "USD", BigInteger.valueOf(1234), NOW, 0, 1L);
+        verify(writer).appendActive("txn-1", LATE, "USD", BigInteger.valueOf(1234), NOW, 0, 1L, "CreateTime");
     }
 
     @Test
     void allowsIdenticalRedelivery() {
-        when(writer.appendActive("txn-duplicate", LATE, "USD", BigInteger.ONE, NOW, 0, 1L))
+        when(writer.appendActive("txn-duplicate", LATE, "USD", BigInteger.ONE, NOW, 0, 1L, "CreateTime"))
                 .thenReturn(AppendResult.DUPLICATE);
 
         handler.handle(event("txn-duplicate", LATE.toString(), "0.01"));
@@ -57,7 +68,7 @@ class DefaultCompletedTransactionHandlerTest {
 
     @Test
     void rejectsConflictingReuseOfAnEventId() {
-        when(writer.appendActive("txn-conflict", LATE, "USD", BigInteger.ONE, NOW, 0, 1L))
+        when(writer.appendActive("txn-conflict", LATE, "USD", BigInteger.ONE, NOW, 0, 1L, "CreateTime"))
                 .thenReturn(AppendResult.CONFLICT);
 
         assertThrows(ConflictingTransactionException.class,
@@ -66,7 +77,7 @@ class DefaultCompletedTransactionHandlerTest {
 
     @Test
     void letsRedisFailuresReachTheKafkaErrorHandler() {
-        when(writer.appendActive("txn-failure", LATE, "USD", BigInteger.ONE, NOW, 0, 1L))
+        when(writer.appendActive("txn-failure", LATE, "USD", BigInteger.ONE, NOW, 0, 1L, "CreateTime"))
                 .thenThrow(new RedisConnectionFailureException("Redis unavailable"));
 
         assertThrows(RedisConnectionFailureException.class,
@@ -102,7 +113,7 @@ class DefaultCompletedTransactionHandlerTest {
             var invalid = record(payload.getBytes(StandardCharsets.UTF_8), -1);
             assertThrows(InvalidTransactionEventException.class, () -> handler.handle(invalid));
             assertThrows(InvalidTransactionEventException.class,
-                    () -> CompletedTransactionRecord.project(invalid, new CompletedTransactionMapper()));
+                    () -> CompletedTransactionRecord.project(invalid, new CompletedTransactionMapper(), admissionPolicy));
         }
         verifyNoInteractions(writer);
     }
@@ -113,6 +124,28 @@ class DefaultCompletedTransactionHandlerTest {
         assertThrows(com.example.transactionaggregation.persistence.redis.RedisWriteFailedException.class,
                 () -> handler.handle(valid));
         verifyNoInteractions(writer);
+    }
+
+    @Test
+    void incompatibleSourceOrFutureSkewInvalidatesReadinessAndKeepsRecordRetryable() {
+        byte[] payload = event("valid", LATE.toString(), "1").value();
+        var wrongSource = new ConsumerRecord<>("completed", 0, 1L, NOW.toEpochMilli(),
+                TimestampType.LOG_APPEND_TIME, 0, payload.length, "key", payload, new RecordHeaders(), Optional.empty());
+        assertThrows(com.example.transactionaggregation.persistence.redis.RedisWriteFailedException.class,
+                () -> handler.handle(wrongSource));
+        assertThrows(com.example.transactionaggregation.persistence.redis.RedisWriteFailedException.class,
+                () -> handler.handle(record(payload, NOW.plusSeconds(6).toEpochMilli())));
+        verify(coordination, org.mockito.Mockito.times(2)).invalidateReady();
+        verifyNoInteractions(writer);
+    }
+
+    @Test
+    void delayedConsumptionUsesOriginalMillisecondAdmissionTime() {
+        Instant admission = NOW.minusSeconds(7200);
+        byte[] payload = event("delayed", admission.minusMillis(1).toString(), "1").value();
+        handler.handle(record(payload, admission.toEpochMilli()));
+        verify(writer).appendActive("delayed", admission.minusMillis(1), "USD", BigInteger.valueOf(100),
+                admission, 0, 1L, "CreateTime");
     }
 
     private static ConsumerRecord<String, byte[]> event(String id, String timestamp, String amount) {

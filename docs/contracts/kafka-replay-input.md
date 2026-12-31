@@ -9,6 +9,7 @@ The application declares `KAFKA_COMPLETED_TOPIC` (default `completed-transaction
 | `retention.ms` | `604800000` (7 days) |
 | `cleanup.policy` | `delete` |
 | `retention.bytes` | `-1` (no topic-level size limit) |
+| `message.timestamp.type` | `LogAppendTime` by default |
 
 Spring Kafka's `spring.kafka.admin.modify-topic-configs` is false. Existing topics retain their settings, including longer retention. Operators of externally provisioned topics can disable application topic creation with `spring.kafka.admin.auto-create=false` and provision the topic before enabling the listener. The replay consumer itself disables automatic topic creation.
 
@@ -24,33 +25,50 @@ Inject `CompletedTransactionReplayInput` and call `open(Duration timeout)` withi
 - The cursor checks unread log starts before polling and checks retained ranges on recapture. Detected deleted ranges, offset-out-of-range failures, metadata failures, or other read failures must abort the candidate; start a fresh cursor and candidate if recovery is retried. The completed topic must remain the same log with stable partition topology throughout recovery and handoff. A detected partition-set change requires restarting. Operator/orchestrator must prevent partition changes, topic recreation, truncation, and destructive retention changes during recovery; cached consumer metadata is not a topology fence.
 - The timeout supplied at open bounds individual blocking Kafka calls (metadata, offsets, poll, position lookup and close), not total recovery time. The caller owns an overall deadline, progress checks, cancellation and closure. Cursors are single-threaded. Keep only the current batch; Kafka fetch buffers also require memory, governed by configured fetch limits and broker maximum record-batch sizes. Kafka can return a first oversized record batch to make progress.
 
-## Provisional admission and recovery policy
+## Approved admission and recovery policy
 
-The following describes the current Issue 04.4 implementation pending approval of the
-producer timestamp source, timestamp precision, migration, event-ID routing and retained
-history correctness rules. Historical service-clock admission decisions cannot be recovered
-exactly from the existing completed-event log. A contract-preserving recovery design would
-durably record the original admission timestamp, decision and authoritative ordering before
-acknowledging source offsets, then replay accepted outcomes and valid marker state. Existing
-history would still require an approved migration or rebaseline.
+Issue 04.4 adopts trusted Kafka record timestamps for both live ingestion and replay,
+with stable event-ID routing and the historical limitations below. The default source is
+broker-assigned `LogAppendTime`. The application provisions that topic setting on new topics,
+and verifies the effective setting through Kafka Admin before recovery and promotion, on a
+newly observed ready generation, and every 30 seconds while serving. The service account requires
+topic DescribeConfigs access. Existing topics retain their settings and must be provisioned
+to match the configured source. The alternative `KAFKA_ADMISSION_TIMESTAMP_TYPE=CreateTime`
+requires trusted producers that set submission timestamps and maintain synchronized clocks.
+Use the same configured source across all instances and keep topic settings stable.
 
-The durable admission time is the Kafka record timestamp, at millisecond precision. Both live
-ingestion and replay validate the payload and admit event timestamps in
-`[admission time - 24h, admission time)`. A record ignored at admission stays ignored during
-replay. The API's `last_updated_utc` represents the latest admitted Kafka timestamp among
-included events. CreateTime requires trusted producer clocks and a timestamp representing
-submission for ingestion. LogAppendTime is also supported and represents broker admission.
-Keep Kafka, Redis and producer clocks aligned. A timestamp-less valid record prevents recovery
-and remains retryable in live processing. Previously processed data with application-clock
-admission can differ after an upgrade and rebuild.
+The durable admission time is the Kafka record timestamp at millisecond precision. Both live
+ingestion and replay validate the payload, then admit event timestamps in
+`[admission time - 24h, admission time)`. An event timestamp equal to the admission millisecond
+is ignored, including when later processing might have made it eligible. A record ignored at
+admission stays ignored during replay. A delayed consumer evaluates the original Kafka admission
+time. The API's `last_updated_utc` is the latest admitted Kafka timestamp among included events.
+Keep Kafka, Redis and application clocks aligned. Valid records with missing or incompatible
+timestamp type or a timestamp ahead of the application clock by more than the configured
+`KAFKA_ADMISSION_MAX_FUTURE_SKEW` (default 5 seconds) invalidate serving readiness, remain
+retryable, and block a replay candidate. Old record timestamps can reflect legitimate delayed
+consumption. Producer clock accuracy at original submission remains an operational requirement.
+
+Previously processed data with application-clock admission can differ after rebuilding.
+The approved policy accepts a new baseline reconstructed from retained compatible records.
+For migration, confirm all retained records use the configured trusted source and stable
+routing, invalidate the previous control generation, and rebuild. A topic source change with
+mixed retained timestamp types blocks promotion; use an explicitly planned compatible source
+or a new baseline topic with the required retained history. A ready generation also records its
+admission type, and reads and writes reject a mismatched configured type. Historical exact
+service-clock admission decisions cannot be recovered from the existing log. Durable original
+admission outcomes and authoritative ordering may be added later to preserve those semantics.
 
 Scan all retained records from the broker's beginning offsets. Kafka record timestamps can
 be producer assigned and do not guarantee event-time ordering. A timestamp seek is unsafe for
 the historical deduplication decisions. Reconstruct acceptance in each partition's offset order.
 All deliveries of one event ID must stay in the same partition and have nondecreasing admission
-timestamps. Partition topology and key routing must stay stable. A detected partition mismatch
-for a retained history marker fails the replay attempt. Live processing continues its ordinary
-duplicate and conflict classification against the retained logical marker. Cross-partition ordering is undefined.
+timestamps. The producer must partition by event ID or otherwise guarantee stable routing;
+partition topology and key routing must stay stable. The atomic writer tracks the observed partition
+and latest admission timestamp for every valid delivery, including ignored records, for seven
+days from the last delivery. A detected routing or order mismatch invalidates live readiness
+and retains the valid source record for retry, or aborts replay. Same-partition, ordered
+conflicts still follow the existing DLT contract. Cross-partition ordering is undefined.
 
 An admitted event ID has a logical conflict/deduplication expiry 48 hours after its event
 timestamp. To reconstruct historical conflict chains, the projection stores a separate history
@@ -61,16 +79,18 @@ The serving marker retains its existing 48-hour event-time expiry and the bucket
 affect admission decisions only.
 
 Recovery establishes a new baseline from the available retained log. If a partition's log start
-is nonzero, the first available timestamp-bearing record must carry an admission timestamp at least 72 hours
-and one minute before recovery begins (24-hour aggregate window, minute buffer and 48-hour deduplication history); an empty
-truncated partition or a more recent start blocks promotion. A new partition beginning at offset
+is nonzero, the first available valid record must carry an admission timestamp at least 72 hours
+and one minute before recovery begins (24-hour aggregate window, minute buffer and 48-hour deduplication history); a truncated partition
+with no valid admission evidence or a more recent start blocks promotion. A new partition beginning at offset
 zero is sufficient evidence of its full history. This check is conservative and requires
 trusted Kafka admission times. It cannot prove complete history or detect a conflict dependency
 chain crossing the retention boundary. Event IDs are required to be globally unique for original
 transactions; repeated conflicting reuse spanning discarded history is outside the recovery
 contract. Operators must ensure the retained stream represents the required admission history,
 including after destructive log changes. Use a fresh candidate if the cursor detects a changed
-or deleted range or Kafka fails. The application cannot recover missing source records.
+or deleted range or Kafka fails. The application cannot recover missing source records. An explicit fixture demonstrates that
+a conflict chain crossing the retained start can reverse subsequent acceptance decisions and
+change the current aggregate under the approved retained-baseline policy.
 
 ## Runtime recovery and handoff
 
@@ -102,8 +122,8 @@ outcomes for the entire serving generation, until a new lease acquisition resets
 A delayed invocation at an already applied offset returns the original conflict outcome or a
 non-mutating duplicate result. This assumes ordered consumption of each assigned partition.
 The persistent conflict fields grow with the number of conflicting records in a serving generation.
-Missing or inconsistent offset metadata blocks ready reads and writes. Deployments with older
-ready control records require explicit invalidation and rebuilding before using the new fencing.
+Missing or inconsistent offset metadata blocks ready reads and writes. Deployments with older ready control records require explicit invalidation and rebuilding
+before using the new fencing and admission-mode binding.
 
 A full retained scan can read approximately seven million records at the target average of
 one million events per day. The ten-minute target requires measured end-to-end recovery capacity
@@ -115,15 +135,18 @@ partitioning/storage. Budget additional Redis space for history markers and over
 A local Docker Desktop run on 2026-12-31 used Kafka native 3.8.0 and Redis 8 Alpine,
 one completed-topic partition, and 1,000,000 unique valid records preloaded across about
 23 hours. The records used evenly spaced millisecond timestamps, ten currencies, and
-0.01-unit amounts. The live listener was stopped during the measurement. After deleting Redis
-state, the recovered generation reached the captured offset 1,000,000 in 82.223 seconds;
-the first checked successful HTTP response with the expected totals arrived after 83.091 seconds.
-The opt-in test runs with
+0.01-unit amounts and explicitly trusted synthetic CreateTime admissions. The live listener
+was stopped while preloading Kafka and recovering an empty ready Redis generation after deletion.
+With the approved timestamp checks and routing markers, the recovered generation reached
+captured offset 1,000,000 in 148.121 seconds. The first checked successful HTTP response with
+the expected totals arrived after 150.034 seconds. The earlier measurement before the review
+and policy changes was 83.091 seconds. The opt-in test runs with
 
 ```sh
 mvn -B -Drebuild.measure=true -Drebuild.measure.count=1000000 -Dtest=TransactionAggregateRecoveryIntegrationTest#measuresRecoveryOfRetainedBacklog test
 ```
 
-This synthetic single-day-sized workload met the ten-minute target locally. The seven-day
+This synthetic single-day-sized workload met the ten-minute target locally. The additional
+route state and per-record checks increase recovery cost and Redis capacity requirements. The seven-day
 retained scan of roughly seven million records, production timestamp and amount distributions,
 duplicates and conflicts at scale, and concurrent live catch-up load remain unmeasured.

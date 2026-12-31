@@ -9,6 +9,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
 import java.math.BigInteger;
 import java.util.List;
 import java.util.Map;
@@ -259,7 +261,7 @@ class RedisRebuildCoordinationTest {
     }
 
     @Test
-    void liveConflictKeepsDltOutcomeAndReplayFailsClosedOnCrossPartitionReuse() {
+    void liveAndReplayFailClosedOnCrossPartitionReuse() {
         var writer = new RedisMinuteBucketWriter(redis);
         Instant now = Instant.ofEpochMilli(Instant.now().toEpochMilli());
         Instant eventTime = now.minusSeconds(10);
@@ -267,8 +269,9 @@ class RedisRebuildCoordinationTest {
         assertThat(first.markReady(active)).isTrue();
         assertThat(writer.appendActive("cross", eventTime, "USD", BigInteger.ONE, now, 0, 1L))
                 .isEqualTo(RedisMinuteBucketWriter.AppendResult.INSERTED);
-        assertThat(writer.appendActive("cross", eventTime, "USD", BigInteger.TWO, now, 1, 1L))
-                .isEqualTo(RedisMinuteBucketWriter.AppendResult.CONFLICT);
+        assertThatThrownBy(() -> writer.appendActive("cross", eventTime, "USD", BigInteger.TWO, now, 1, 1L))
+                .isInstanceOf(RedisWriteFailedException.class);
+        assertThat(first.inspect().status()).isEqualTo(REBUILDING);
         var candidate = second.tryAcquire(TTL).orElseThrow();
         assertThatThrownBy(() -> writer.appendCandidateBatch(candidate, List.of(
                 new RedisMinuteBucketWriter.CandidateRecord("cross", eventTime, "USD", BigInteger.ONE, now, 0, 1L),
@@ -276,6 +279,58 @@ class RedisRebuildCoordinationTest {
                 .isInstanceOf(RedisWriteFailedException.class);
         assertThat(second.inspect().status()).isEqualTo(REBUILDING);
         assertThat(second.release(candidate)).isTrue();
+    }
+
+    @Test
+    void ignoredDeliveriesStillEstablishRoutingAndMonotonicAdmissionOrder() {
+        var active = first.tryAcquire(TTL).orElseThrow();
+        assertThat(first.markReady(active)).isTrue();
+        var writer = new RedisMinuteBucketWriter(redis);
+        Instant now = Instant.ofEpochMilli(Instant.now().toEpochMilli());
+        assertThat(writer.appendActive("order", now, "USD", BigInteger.ONE, now, 0, 1L))
+                .isEqualTo(RedisMinuteBucketWriter.AppendResult.SKIPPED);
+        assertThatThrownBy(() -> writer.appendActive("order", now.minusSeconds(5), "USD", BigInteger.ONE,
+                now.minusMillis(1), 0, 2L)).isInstanceOf(RedisWriteFailedException.class);
+        assertThat(first.inspect().status()).isEqualTo(REBUILDING);
+        var candidate = second.tryAcquireUnavailable(TTL).orElseThrow();
+        assertThatThrownBy(() -> writer.appendCandidateBatch(candidate, List.of(
+                new RedisMinuteBucketWriter.CandidateRecord("order", now, "USD", BigInteger.ONE, now, 0, 1L),
+                new RedisMinuteBucketWriter.CandidateRecord("order", now.minusSeconds(5), "USD", BigInteger.ONE,
+                        now.minusMillis(1), 0, 2L))))
+                .isInstanceOf(RedisWriteFailedException.class);
+    }
+
+    @Test
+    void discardedConflictChainCanChangeTheApprovedRetainedBaseline() {
+        Instant now = Instant.ofEpochMilli(Instant.now().toEpochMilli());
+        List<RedisMinuteBucketWriter.CandidateRecord> chain = new ArrayList<>();
+        long[] hoursAgo = {192, 156, 120, 84, 48, 12};
+        for (int i = 0; i < hoursAgo.length; i++) {
+            Instant admission = now.minus(Duration.ofHours(hoursAgo[i]));
+            chain.add(new RedisMinuteBucketWriter.CandidateRecord("chain", admission.minusSeconds(1),
+                    "USD", BigInteger.valueOf(i + 1L), admission, 0, i));
+        }
+        var writer = new RedisMinuteBucketWriter(redis);
+        var full = first.tryAcquire(TTL).orElseThrow();
+        writer.appendCandidateBatch(full, chain);
+        assertThat(first.release(full)).isTrue();
+        var retained = second.tryAcquire(TTL).orElseThrow();
+        writer.appendCandidateBatch(retained, chain.subList(1, chain.size()));
+        Instant latestMinute = chain.getLast().eventTimestamp().truncatedTo(ChronoUnit.MINUTES);
+        assertThat(redis.hasKey(RedisMinuteBucket.summaryKey(full.candidate(), latestMinute))).isFalse();
+        assertThat(redis.opsForHash().get(RedisMinuteBucket.summaryKey(retained.candidate(), latestMinute), "USD"))
+                .asString().startsWith("6|");
+        assertThat(second.release(retained)).isTrue();
+    }
+
+    @Test
+    void readyPolicyMustMatchTheConfiguredTimestampType() {
+        var lease = first.tryAcquire(TTL).orElseThrow();
+        assertThat(first.markReady(lease, Map.of(0, 0L), "LogAppendTime")).isTrue();
+        assertThat(first.requireReadyGeneration("LogAppendTime")).isEqualTo(lease.candidate());
+        assertThatThrownBy(() -> first.requireReadyGeneration("CreateTime")).isInstanceOf(RedisWriteFailedException.class);
+        assertThat(first.invalidateReady(lease.candidate())).isTrue();
+        assertThat(first.inspect().status()).isEqualTo(REBUILDING);
     }
 
     @Test

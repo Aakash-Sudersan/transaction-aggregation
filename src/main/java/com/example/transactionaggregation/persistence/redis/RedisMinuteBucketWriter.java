@@ -59,9 +59,15 @@ public final class RedisMinuteBucketWriter {
 
     public AppendResult appendActive(String eventId, Instant eventTimestamp, String currencyCode,
                                      BigInteger minorUnits, Instant ingestedAt, int partition, long offset) {
+        return appendActive(eventId, eventTimestamp, currencyCode, minorUnits, ingestedAt, partition, offset, null);
+    }
+
+    public AppendResult appendActive(String eventId, Instant eventTimestamp, String currencyCode,
+                                     BigInteger minorUnits, Instant ingestedAt, int partition, long offset,
+                                     String admissionType) {
         RedisAggregateNamespace namespace;
         try {
-            namespace = coordination.requireReadyGeneration();
+            namespace = coordination.requireReadyGeneration(admissionType);
         } catch (RuntimeException exception) {
             throw new RedisWriteFailedException("Cannot select ready aggregate generation", exception);
         }
@@ -184,6 +190,7 @@ public final class RedisMinuteBucketWriter {
         keys.add(RedisRebuildCoordination.CONTROL_KEY);
         keys.add(namespace.keyPrefix() + "history:" + eventId);
         keys.add(RedisRebuildCoordination.OFFSET_STATE_KEY);
+        keys.add(namespace.keyPrefix() + "route:" + eventId);
         return keys;
     }
 
@@ -217,6 +224,7 @@ public final class RedisMinuteBucketWriter {
             case 2 -> AppendResult.DUPLICATE;
             case 3 -> AppendResult.CONFLICT;
             case 4 -> throw new RedisWriteFailedException("Redis aggregate generation write was fenced");
+            case 5 -> throw new RedisWriteFailedException("Incompatible event-ID partition or admission order");
             default -> throw new RedisWriteFailedException("Unexpected Redis write result: " + result);
         };
     }

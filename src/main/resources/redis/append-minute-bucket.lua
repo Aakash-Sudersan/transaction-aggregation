@@ -37,6 +37,17 @@ local function apply_writes()
     return 1
 end
 
+local function incompatible()
+    if role == 'active' then
+        local unavailable = 'rebuilding|' .. generation .. '||0'
+        if not redis.acl_check_cmd('SET', KEYS[4], unavailable) then
+            return redis.error_reply('NOPERM Aggregate invalidation denied')
+        end
+        redis.call('SET', KEYS[4], unavailable)
+    end
+    return 5
+end
+
 local conflict_field
 if record_aware then
     conflict_field = 'conflict:' .. partition .. ':' .. record_offset
@@ -53,6 +64,20 @@ if record_aware then
             return 2
         end
     end
+
+    -- Stable routing and nondecreasing admission times are required for deterministic replay.
+    -- Covered and stale live offsets above return their saved outcome before checking this rule.
+    local route = redis.call('GET', KEYS[7])
+    if route then
+        local previous_partition, latest_admission = string.match(route, '^(%d+)|(%d+)$')
+        if not previous_partition or not latest_admission then
+            return redis.error_reply('Invalid aggregate routing marker')
+        end
+        if previous_partition ~= partition or tonumber(admission_ms) < tonumber(latest_admission) then
+            return incompatible()
+        end
+    end
+    writes[#writes + 1] = {'SET', KEYS[7], partition .. '|' .. admission_ms, 'EX', 604800}
 end
 
 -- Advance the applied offset in the same script as its projection and retain conflict outcomes.
@@ -100,8 +125,8 @@ if record_aware then
         if not expiry then
             return redis.error_reply('Invalid aggregate history marker')
         end
-        if role == 'candidate' and previous_partition ~= partition then
-            return redis.error_reply('Inconsistent event ID partition during replay')
+        if previous_partition ~= partition then
+            return incompatible()
         end
         if tonumber(admission_ms) < tonumber(expiry) then
             if previous_fingerprint == fingerprint then return finish(2) end

@@ -47,11 +47,29 @@ public final class RedisRebuildCoordination {
     }
 
     public RedisAggregateNamespace requireReadyGeneration() {
+        return requireReadyGeneration(null);
+    }
+
+    public RedisAggregateNamespace requireReadyGeneration(String admissionType) {
         State state = inspect();
-        if (state.status() != Status.READY) {
+        if (state.status() != Status.READY || (admissionType != null && !admissionType.equals(state.admissionType()))) {
             throw new RedisWriteFailedException("Redis aggregate is not ready");
         }
         return state.generation();
+    }
+
+    /** Stop serving a generation after detecting incompatible source metadata. */
+    public boolean invalidateReady() {
+        return invalidateReady(null);
+    }
+
+    public boolean invalidateReady(RedisAggregateNamespace expected) {
+        String result = execute("invalidate", expected == null ? "" : expected.generation(), "", "0");
+        return switch (result) {
+            case "1" -> true;
+            case "0" -> false;
+            default -> throw new RedisWriteFailedException("Unexpected Redis invalidation result: " + result);
+        };
     }
 
     /** Extends a still-live lease from Redis server time. Expired leases cannot be revived. */
@@ -74,8 +92,15 @@ public final class RedisRebuildCoordination {
 
     /** Atomically publishes coverage and readiness for the drained replay boundary. */
     public boolean markReady(Lease lease, Map<Integer, Long> boundary) {
+        return markReady(lease, boundary, "");
+    }
+
+    public boolean markReady(Lease lease, Map<Integer, Long> boundary, String admissionType) {
+        if (!List.of("", "CreateTime", "LogAppendTime").contains(admissionType)) {
+            throw new IllegalArgumentException("Invalid admission timestamp type");
+        }
         List<String> args = new ArrayList<>(List.of("promote", lease.candidate().generation(),
-                lease.token().toString(), "0"));
+                lease.token().toString(), "0", admissionType));
         if (boundary.isEmpty()) {
             throw new IllegalArgumentException("Replay boundary must include at least one partition");
         }
@@ -99,18 +124,18 @@ public final class RedisRebuildCoordination {
     public State inspect() {
         String result = execute("inspect", "", "", "0");
         if (result.equals("missing")) {
-            return new State(Status.UNINITIALIZED, null, null, null);
+            return new State(Status.UNINITIALIZED, null, null, null, null);
         }
         String[] fields = result.split("\\|", -1);
         RedisAggregateNamespace generation = new RedisAggregateNamespace(fields[1]);
         if (fields[0].equals("ready")) {
-            return new State(Status.READY, generation, null, null);
+            return new State(Status.READY, generation, null, null, fields[4]);
         }
         if (fields[2].isEmpty()) {
-            return new State(Status.REBUILDING, generation, null, null);
+            return new State(Status.REBUILDING, generation, null, null, null);
         }
         return new State(Status.REBUILDING, generation, new Lease(generation, UUID.fromString(fields[2])),
-                Instant.ofEpochMilli(Long.parseLong(fields[3])));
+                Instant.ofEpochMilli(Long.parseLong(fields[3])), null);
     }
 
     private boolean transition(String action, Lease lease, long ttlMillis) {
@@ -151,7 +176,7 @@ public final class RedisRebuildCoordination {
     public enum Status { UNINITIALIZED, REBUILDING, READY }
 
     /** Generation is absent when uninitialized; owner and expiry are present only for a live lease. */
-    public record State(Status status, RedisAggregateNamespace generation, Lease owner, Instant expiresAt) {
+    public record State(Status status, RedisAggregateNamespace generation, Lease owner, Instant expiresAt, String admissionType) {
         public boolean owns(Lease lease) {
             return owner != null && owner.equals(lease);
         }

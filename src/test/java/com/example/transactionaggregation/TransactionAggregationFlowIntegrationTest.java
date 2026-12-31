@@ -47,6 +47,7 @@ import org.apache.kafka.clients.admin.AdminClientConfig;
 import org.apache.kafka.clients.admin.AlterConfigOp;
 import org.apache.kafka.clients.admin.ConfigEntry;
 import org.apache.kafka.clients.admin.NewTopic;
+import org.apache.kafka.clients.admin.NewPartitions;
 import org.apache.kafka.clients.admin.OffsetSpec;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
@@ -75,6 +76,7 @@ import org.springframework.data.redis.core.RedisCallback;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.HttpStatus;
 import org.springframework.kafka.config.ConcurrentKafkaListenerContainerFactory;
+import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.support.KafkaHeaders;
 import org.springframework.kafka.support.LoggingProducerListener;
@@ -95,6 +97,7 @@ import tools.jackson.databind.json.JsonMapper;
 @TestMethodOrder(MethodOrderer.OrderAnnotation.class)
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
+        "app.kafka.admission.timestamp-type=CreateTime",
         "app.kafka.listener.enabled=true",
         "app.kafka.rebuild.enabled=false",
         "app.kafka.completed-topic=completed-transactions"
@@ -139,6 +142,9 @@ class TransactionAggregationFlowIntegrationTest {
     @Autowired
     private CompletedTransactionHandler handler;
 
+    @Autowired
+    private KafkaListenerEndpointRegistry listeners;
+
     @LocalServerPort
     private int port;
 
@@ -153,7 +159,7 @@ class TransactionAggregationFlowIntegrationTest {
         });
         var coordination = new RedisRebuildCoordination(redisTemplate);
         var lease = coordination.tryAcquire(Duration.ofSeconds(30)).orElseThrow();
-        assertThat(coordination.markReady(lease)).isTrue();
+        assertThat(coordination.markReady(lease, Map.of(0, 0L), "CreateTime")).isTrue();
         generationPrefix = "transaction:aggregate:v1:generation:" + lease.candidate().generation() + ":";
     }
 
@@ -257,7 +263,7 @@ class TransactionAggregationFlowIntegrationTest {
                 retryAttempt.complete(new ObservedAppend(result, ingestionTime));
                 assertThat(releaseRetry.await(30, TimeUnit.SECONDS)).isTrue();
                 return result;
-            }).when(writer).appendActive(eq(eventId), any(), any(), any(), any(), anyInt(), anyLong());
+            }).when(writer).appendActive(eq(eventId), any(), any(), any(), any(), anyInt(), anyLong(), eq("CreateTime"));
 
             // Publish exactly once. The container must redeliver this broker record itself.
             RecordMetadata uncertain = publishRawPayload(key, producerPayload(eventId, eventTimestamp, "0.66"));
@@ -296,7 +302,7 @@ class TransactionAggregationFlowIntegrationTest {
                 releaseRetry.countDown();
                 await().atMost(Duration.ofSeconds(15)).untilAsserted(() ->
                         assertThat(committedOffset(admin, sourcePartition)).isEqualTo(uncertain.offset() + 1));
-                verify(writer, times(2)).appendActive(eq(eventId), any(), any(), any(), any(), anyInt(), anyLong());
+                verify(writer, times(2)).appendActive(eq(eventId), any(), any(), any(), any(), anyInt(), anyLong(), eq("CreateTime"));
                 JsonNode afterRetry = JSON.readTree(readAggregate());
                 assertThat(afterRetry.path("totals")).isEqualTo(accepted.path("totals"));
                 assertThat(afterRetry.path("last_updated_utc")).isEqualTo(accepted.path("last_updated_utc"));
@@ -623,7 +629,7 @@ class TransactionAggregationFlowIntegrationTest {
                 });
                 assertThat(writer.appendCandidate(lease, id, timestamp.toInstant(), "USD", BigInteger.valueOf(100),
                         Instant.now())).isEqualTo(AppendResult.INSERTED);
-                assertThat(coordination.markReady(lease)).isTrue();
+                assertThat(coordination.markReady(lease, Map.of(0, 0L), "CreateTime")).isTrue();
                 await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> {
                     assertThat(committedOffset(admin, partition)).isEqualTo(next.offset() + 1);
                     assertEqualsTotal("USD", "3");
@@ -700,6 +706,36 @@ class TransactionAggregationFlowIntegrationTest {
             if (!records.isEmpty()) return records.iterator().next();
         }
         throw new AssertionError("Kafka consumer did not receive reassigned record");
+    }
+
+    @Test
+    @Order(Integer.MAX_VALUE - 1)
+    void incompatibleEventIdRoutingMakesServingUnavailableWithoutAcknowledgingTheRecord() throws Exception {
+        String id = "route-violation-" + UUID.randomUUID();
+        Instant timestamp = Instant.now().minusSeconds(3);
+        try (Admin admin = Admin.create(Map.of(AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG,
+                kafka.getBootstrapServers()))) {
+            listeners.stop();
+            admin.createPartitions(Map.of(COMPLETED_TOPIC, NewPartitions.increaseTo(2))).all().get(10, TimeUnit.SECONDS);
+            listeners.start();
+            var first = deadLetterKafkaTemplate.send(new ProducerRecord<>(COMPLETED_TOPIC, 0,
+                    clock.instant().toEpochMilli(), id, producerPayload(id, timestamp.atOffset(ZoneOffset.UTC), "1")))
+                    .get(10, TimeUnit.SECONDS).getRecordMetadata();
+            awaitCommitted(admin, first);
+            assertEqualsTotal("USD", "1");
+            var invalid = deadLetterKafkaTemplate.send(new ProducerRecord<>(COMPLETED_TOPIC, 1,
+                    clock.instant().toEpochMilli(), id, producerPayload(id, timestamp.atOffset(ZoneOffset.UTC), "1")))
+                    .get(10, TimeUnit.SECONDS).getRecordMetadata();
+            await().during(Duration.ofSeconds(2)).atMost(Duration.ofSeconds(15)).untilAsserted(() -> {
+                assertThat(requestAggregate().statusCode()).isEqualTo(503);
+                var offsets = admin.listConsumerGroupOffsets(GROUP_ID).partitionsToOffsetAndMetadata()
+                        .get(5, TimeUnit.SECONDS);
+                var committed = offsets.get(new TopicPartition(COMPLETED_TOPIC, 1));
+                assertThat(committed == null || committed.offset() <= invalid.offset()).isTrue();
+            });
+        } finally {
+            listeners.stop();
+        }
     }
 
     @Test

@@ -25,6 +25,7 @@ import java.util.concurrent.TimeUnit;
 import com.example.transactionaggregation.application.CompletedTransactionMapper;
 import com.example.transactionaggregation.ingestion.CompletedTransactionReplayInput;
 import com.example.transactionaggregation.ingestion.CompletedTransactionRebuild;
+import com.example.transactionaggregation.ingestion.KafkaAdmissionPolicy;
 import com.example.transactionaggregation.persistence.redis.RedisMinuteBucketWriter;
 import com.example.transactionaggregation.persistence.redis.RedisWriteFailedException;
 import com.example.transactionaggregation.persistence.redis.RedisRebuildCoordination;
@@ -59,6 +60,7 @@ import tools.jackson.databind.json.JsonMapper;
 @Testcontainers(disabledWithoutDocker = true)
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
+        "app.kafka.admission.timestamp-type=CreateTime",
         "app.kafka.listener.enabled=true", "app.kafka.rebuild.enabled=true"
 })
 class TransactionAggregateRecoveryIntegrationTest {
@@ -99,6 +101,9 @@ class TransactionAggregateRecoveryIntegrationTest {
 
     @Autowired
     CompletedTransactionMapper mapper;
+
+    @Autowired
+    KafkaAdmissionPolicy admissionPolicy;
 
     @MockitoSpyBean
     RedisMinuteBucketWriter writer;
@@ -212,7 +217,7 @@ class TransactionAggregateRecoveryIntegrationTest {
                     assertThat(stale).isNotNull();
                     redis.delete(RedisRebuildCoordination.CONTROL_KEY);
                     var secondRebuild = new CompletedTransactionRebuild(
-                            new RedisRebuildCoordination(redis), new RedisMinuteBucketWriter(redis), replayInput, mapper);
+                            new RedisRebuildCoordination(redis), new RedisMinuteBucketWriter(redis), replayInput, mapper, admissionPolicy);
                     secondRebuild.recoverUnavailable();
                     var winner = coordination.inspect().generation();
                     assertThat(winner).isNotEqualTo(stale.candidate());

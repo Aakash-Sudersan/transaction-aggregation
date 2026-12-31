@@ -43,6 +43,13 @@ if action == 'inspect' then
     if status == 'ready' and redis.call('HGET', KEYS[2], 'generation') ~= generation then
         return redis.error_reply('Missing or inconsistent aggregate offset state')
     end
+    if status == 'ready' then
+        local admissionType = redis.call('HGET', KEYS[2], 'admission-type') or ''
+        if admissionType ~= '' and admissionType ~= 'CreateTime' and admissionType ~= 'LogAppendTime' then
+            return redis.error_reply('Invalid ready aggregate admission timestamp type')
+        end
+        return raw .. '|' .. admissionType
+    end
     if status == 'rebuilding' and not live then
         return 'rebuilding|' .. generation .. '||0'
     end
@@ -65,6 +72,9 @@ if action == 'acquire' or action == 'recover' or action == 'renew' then
     end
     nextRecord = 'rebuilding|' .. candidate .. '|' .. token .. '|'
         .. string.format('%.0f', math.min(now + ttl, deadline))
+elseif action == 'invalidate' then
+    if status ~= 'ready' or (candidate ~= '' and candidate ~= generation) then return '0' end
+    nextRecord = 'rebuilding|' .. generation .. '||0'
 elseif action == 'release' or action == 'ready' or action == 'promote' then
     if not owns then return '0' end
     local nextStatus = action == 'release' and 'rebuilding' or 'ready'
@@ -74,12 +84,12 @@ else
 end
 
 if action == 'promote' then
-    local fields = {}
-    for i = 5, #ARGV, 2 do
+    local fields = {'admission-type', ARGV[5]}
+    for i = 6, #ARGV, 2 do
         fields[#fields + 1] = ARGV[i]
         fields[#fields + 1] = ARGV[i + 1]
     end
-    if #fields == 0 or redis.call('HGET', KEYS[2], 'generation') ~= generation then
+    if #fields <= 2 or redis.call('HGET', KEYS[2], 'generation') ~= generation then
         return redis.error_reply('Invalid replay offset state')
     end
     if not redis.acl_check_cmd('HSET', KEYS[2], unpack(fields))

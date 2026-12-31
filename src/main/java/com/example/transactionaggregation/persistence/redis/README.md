@@ -57,8 +57,12 @@ An identical event ID in distinct generations has independent deduplication and 
 checks. A fresh generation therefore starts empty and can receive a replay without modifying
 the legacy aggregate. All three key types use the existing expiry rules in every generation.
 The record-aware writer also stores `history:<event-id>` with logical marker expiry, partition
-and fingerprint for seven days, supporting historical conflict evaluation. The persistent `transaction:aggregate:v1:offset-state` hash contains the current generation,
-absolute rebuild deadline, covered replay offsets, per-partition applied live offsets, and conflict outcomes keyed by
+and fingerprint for seven days, supporting historical conflict evaluation. The separate
+`route:<event-id>` key retains the observed partition and latest trusted admission timestamp
+for seven days from the last valid delivery, including ignored events. Routing and admission
+order incompatibility invalidate the ready control record in the fenced script. The persistent `transaction:aggregate:v1:offset-state` hash contains the current generation,
+absolute rebuild deadline, approved admission timestamp type, covered replay offsets,
+per-partition applied live offsets, and conflict outcomes keyed by
 partition and offset. Acquisition atomically resets the hash for the new generation. Writes
 check its generation and save the applied offset and outcome in the projection script; only
 conflicts require an individual outcome field. The hash remains available for the whole serving
@@ -88,7 +92,8 @@ Each marker expires 48 hours after the original event timestamp, rounded up to a
 This continues to detect conflicting reuse after the original bucket expires.
 
 There are up to two bucket hashes per retained minute and one serving marker per retained event.
-The seven-day history markers add one key per accepted ID in the retained history. Prefix storage
+The seven-day history markers add one key per accepted ID in the retained history, and
+the route markers add one key per valid ID delivered during that period. Prefix storage
 grows with the number of distinct event offsets per currency, with up to 11 new fields per
 inserted event.
 
@@ -193,7 +198,7 @@ by burst minutes, and 8.15 GiB if every minute in the retained period is at 116 
 At one million events per day, the second day of markers costs about 126 MiB in measured key bytes.
 Add headroom for expiry and key dictionaries,
 allocator fragmentation, client buffers, any persistence or replication, and producer variability.
-These estimates predate the seven-day history markers and recovery metadata. They depend on
+These estimates predate the seven-day history and routing markers and recovery metadata. They depend on
 the actual timestamp, currency, amount, and ID distributions. The sample
 does not establish RSS at a full retained window, concurrent Kafka and HTTP throughput, latency,
 freshness, or replay and recovery time. Issue 07 tracks those deployment measurements.
