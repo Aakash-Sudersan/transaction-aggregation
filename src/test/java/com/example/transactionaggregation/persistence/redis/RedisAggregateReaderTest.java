@@ -13,6 +13,7 @@ import static org.mockito.Mockito.when;
 
 import java.math.BigInteger;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
@@ -71,6 +72,28 @@ class RedisAggregateReaderTest {
         });
         // Keep the oldest fixture alive on real Redis regardless of the host's current minute offset.
         minute = Instant.now().truncatedTo(ChronoUnit.MINUTES).plus(2, ChronoUnit.MINUTES);
+    }
+
+    @Test
+    void activeReadFailsClosedWhenReadinessIsLostOrGenerationChanges() {
+        var coordination = new RedisRebuildCoordination(redis);
+        Instant end = minute.plusSeconds(20);
+        var reader = readerAt(end);
+        assertThatThrownBy(reader::currentActiveAggregate).isInstanceOf(RedisAggregateUnavailableException.class);
+        var lease = coordination.tryAcquire(Duration.ofSeconds(30)).orElseThrow();
+        assertThatThrownBy(reader::currentActiveAggregate).isInstanceOf(RedisAggregateUnavailableException.class);
+        assertThat(coordination.markReady(lease)).isTrue();
+        assertThat(reader.currentActiveAggregate().totals()).isEmpty();
+
+        StringRedisTemplate observed = spy(redis);
+        doAnswer(invocation -> {
+            Object summaries = invocation.callRealMethod();
+            var next = coordination.tryAcquire(Duration.ofSeconds(30)).orElseThrow();
+            assertThat(coordination.markReady(next)).isTrue();
+            return summaries;
+        }).when(observed).executePipelined(ArgumentMatchers.<RedisCallback<Void>>any());
+        var racingReader = new RedisAggregateReader(observed, fixed(end), () -> epochMinute(end));
+        assertThatThrownBy(racingReader::currentActiveAggregate).isInstanceOf(RedisAggregateUnavailableException.class);
     }
 
     @Test

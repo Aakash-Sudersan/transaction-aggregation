@@ -137,6 +137,9 @@ class CompletedTransactionReplayInputIntegrationTest {
                 assertThat(first.headers().lastHeader("source").value()).containsExactly(7);
                 assertThat(records.stream().filter(record -> record.partition() == 1).findFirst().orElseThrow().value()).isNull();
                 assertThat(cursor.readBatch()).isEmpty();
+                var originalBoundary = cursor.endOffsets();
+                cursor.verifyBoundary();
+                assertThat(cursor.endOffsets()).isEqualTo(originalBoundary);
 
                 assertThat(cursor.recaptureEndOffsets()).containsExactlyInAnyOrderEntriesOf(Map.of(p0, 512L, p1, 1L, p2, 1L));
                 assertThat(drain(cursor)).hasSize(2).anySatisfy(record -> {

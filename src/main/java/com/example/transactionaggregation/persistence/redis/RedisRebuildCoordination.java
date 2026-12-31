@@ -2,7 +2,10 @@ package com.example.transactionaggregation.persistence.redis;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
@@ -10,8 +13,10 @@ import java.util.UUID;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
+import org.springframework.stereotype.Component;
 
 /** Persistent control state and distributed lease for aggregate rebuilds on one Redis primary. */
+@Component
 public final class RedisRebuildCoordination {
     public static final String CONTROL_KEY = "transaction:aggregate:v1:control";
     public static final Duration MAX_LEASE = Duration.ofMinutes(10);
@@ -34,6 +39,20 @@ public final class RedisRebuildCoordination {
         return transition("acquire", lease, leaseMillis(ttl)) ? Optional.of(lease) : Optional.empty();
     }
 
+    /** Automatic recovery must not invalidate a generation promoted by another instance. */
+    public Optional<Lease> tryAcquireUnavailable(Duration ttl) {
+        Lease lease = new Lease(new RedisAggregateNamespace(UUID.randomUUID().toString()), UUID.randomUUID());
+        return transition("recover", lease, leaseMillis(ttl)) ? Optional.of(lease) : Optional.empty();
+    }
+
+    public RedisAggregateNamespace requireReadyGeneration() {
+        State state = inspect();
+        if (state.status() != Status.READY) {
+            throw new RedisWriteFailedException("Redis aggregate is not ready");
+        }
+        return state.generation();
+    }
+
     /** Extends a still-live lease from Redis server time. Expired leases cannot be revived. */
     public boolean renew(Lease lease, Duration ttl) {
         return transition("renew", lease, leaseMillis(ttl));
@@ -50,6 +69,29 @@ public final class RedisRebuildCoordination {
      */
     public boolean markReady(Lease lease) {
         return transition("ready", lease, 0);
+    }
+
+    /** Atomically publishes coverage and readiness for the drained replay boundary. */
+    public boolean markReady(Lease lease, Map<Integer, Long> boundary) {
+        List<String> args = new ArrayList<>(List.of("promote", lease.candidate().generation(),
+                lease.token().toString(), "0"));
+        if (boundary.isEmpty()) {
+            throw new IllegalArgumentException("Replay boundary must include at least one partition");
+        }
+        boundary.forEach((partition, offset) -> {
+            if (partition < 0 || offset < 0) {
+                throw new IllegalArgumentException("Replay partition and offset must be nonnegative");
+            }
+            args.add(Integer.toString(partition));
+            args.add(String.format(Locale.ROOT, "%019d", offset));
+        });
+        String result = redis.execute(CONTROL, List.of(CONTROL_KEY, lease.candidate().keyPrefix() + "replay-boundary"),
+                args.toArray());
+        return switch (Objects.requireNonNull(result, "Missing promotion result")) {
+            case "1" -> true;
+            case "0" -> false;
+            default -> throw new RedisWriteFailedException("Unexpected Redis promotion result: " + result);
+        };
     }
 
     /** Snapshot for observation only. Use the same Lua operation as a guarded write for authorization. */

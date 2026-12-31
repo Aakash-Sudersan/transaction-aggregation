@@ -55,6 +55,21 @@ public final class RedisAggregateReader {
         return currentAggregate(RedisAggregateNamespace.LEGACY);
     }
 
+    /** Reads only the authoritative serving generation and revalidates it before returning. */
+    public Result currentActiveAggregate() {
+        try {
+            var coordination = new RedisRebuildCoordination(redis);
+            var generation = coordination.requireReadyGeneration();
+            Result result = currentAggregate(generation);
+            if (!generation.equals(coordination.requireReadyGeneration())) {
+                throw new RedisAggregateUnavailableException("Redis aggregate generation changed during read");
+            }
+            return result;
+        } catch (RuntimeException exception) {
+            throw new RedisAggregateUnavailableException("Redis active aggregate read failed", exception);
+        }
+    }
+
     /** Reads the rolling aggregate for the selected generation. */
     public Result currentAggregate(RedisAggregateNamespace namespace) {
         Objects.requireNonNull(namespace, "namespace");

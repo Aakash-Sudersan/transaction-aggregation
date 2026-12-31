@@ -1,4 +1,36 @@
-local currency, amount, ingested_at, offset, bucket_expires_at, marker_expires_at, fingerprint = unpack(ARGV)
+local currency, amount, ingested_at, offset, bucket_expires_at, marker_expires_at, fingerprint,
+    role, generation, token, skip, partition, record_offset, admission_ms = unpack(ARGV)
+
+if role ~= 'storage' then
+    if generation == 'v1' then return 4 end
+    local raw = redis.call('GET', KEYS[4])
+    if role == 'active' then
+        if raw ~= 'ready|' .. generation .. '||0' then return 4 end
+    elseif role == 'candidate' then
+        if not raw then return 4 end
+        local status, current, owner, expiry = string.match(raw, '^(%a+)|([%w_-]+)|([%w-]*)|(%d+)$')
+        expiry = tonumber(expiry)
+        if status ~= 'rebuilding' or current ~= generation or owner ~= token
+            or not expiry or expiry > 9007199254740991 then return 4 end
+        local time = redis.call('TIME')
+        local now = time[1] * 1000 + math.floor(time[2] / 1000)
+        if expiry <= now then return 4 end
+    else
+        return redis.error_reply('Invalid aggregate write role')
+    end
+end
+local record_aware = partition and partition ~= '-1'
+if record_aware and role == 'active' then
+    local boundary = redis.call('HGET', KEYS[6], partition)
+    if boundary and (#boundary ~= 19 or not string.match(boundary, '^%d+$')) then
+        return redis.error_reply('Invalid aggregate replay coverage')
+    end
+    if boundary and record_offset < boundary then
+        if redis.call('HEXISTS', KEYS[7], record_offset) == 1 then return 3 end
+        return 2
+    end
+end
+if skip == 'true' then return 0 end
 
 local function valid_expiry(value)
     -- Redis expects integer milliseconds and Lua must be able to compare them exactly.
@@ -12,17 +44,61 @@ end
 
 local now = redis.call('TIME')
 local now_millis = now[1] * 1000 + math.floor(now[2] / 1000)
-if tonumber(bucket_expires_at) <= now_millis then
-    return 0
+local bucket_live = tonumber(bucket_expires_at) > now_millis
+local marker_live = tonumber(marker_expires_at) > now_millis
+if not record_aware and not bucket_live then return 0 end
+
+-- A retained history marker carries the logical expiry for deterministic admission
+-- even when an older event's serving bucket or physical marker has expired.
+local writes = {}
+local function apply_writes()
+    for _, write in ipairs(writes) do
+        if not redis.acl_check_cmd(unpack(write)) then
+            return redis.error_reply('NOPERM Aggregate write denied for ' .. write[1])
+        end
+    end
+    for _, write in ipairs(writes) do redis.call(unpack(write)) end
+    return 1
 end
 
 local stored_fingerprint = redis.call('GET', KEYS[3])
-if stored_fingerprint then
-    if stored_fingerprint == fingerprint then
-        return 2
+if record_aware then
+    local history = redis.call('GET', KEYS[5])
+    if history then
+        local expiry, previous_partition, previous_fingerprint = string.match(history, '^(%d+)|(%d+)|(.+)$')
+        if not expiry then
+            return redis.error_reply('Invalid aggregate history marker')
+        end
+        if role == 'candidate' and previous_partition ~= partition then
+            return redis.error_reply('Inconsistent event ID partition during replay')
+        end
+        if tonumber(admission_ms) < tonumber(expiry) then
+            if previous_fingerprint == fingerprint then return 2 end
+            if role == 'candidate' then
+                -- Replay is independent of the live group. Remember conflicts for pending live records.
+                redis.call('HGET', KEYS[7], record_offset)
+                writes[#writes + 1] = {'HSET', KEYS[7], record_offset, '1'}
+                writes[#writes + 1] = {'EXPIRE', KEYS[7], 691200}
+                local applied = apply_writes()
+                if applied ~= 1 then return applied end
+            end
+            return 3
+        end
+    elseif stored_fingerprint then
+        if stored_fingerprint == fingerprint then return 2 end
+        return 3
     end
+    writes[#writes + 1] = {'SET', KEYS[5], marker_expires_at .. '|' .. partition .. '|' .. fingerprint,
+        'EX', 604800}
+elseif stored_fingerprint then
+    if stored_fingerprint == fingerprint then return 2 end
     return 3
 end
+
+if marker_live then
+    writes[#writes + 1] = {'SET', KEYS[3], fingerprint, 'PXAT', marker_expires_at}
+end
+if not bucket_live then return apply_writes() end
 
 -- Redis Lua numbers cannot represent arbitrary monetary totals. Add decimal digits with carry.
 local function add(left, right)
@@ -69,19 +145,8 @@ for i, field in ipairs(fields) do
 end
 
 -- Redis scripts do not roll back runtime errors. Check each exact write before mutating anything.
-local writes = {
-    {'HSET', KEYS[1], currency, total},
-    {'HSET', KEYS[2], unpack(updates)},
-    {'PEXPIREAT', KEYS[1], bucket_expires_at},
-    {'PEXPIREAT', KEYS[2], bucket_expires_at},
-    {'SET', KEYS[3], fingerprint, 'PXAT', marker_expires_at},
-}
-for _, write in ipairs(writes) do
-    if not redis.acl_check_cmd(unpack(write)) then
-        return redis.error_reply('NOPERM Aggregate write denied for ' .. write[1])
-    end
-end
-for _, write in ipairs(writes) do
-    redis.call(unpack(write))
-end
-return 1
+table.insert(writes, 1, {'HSET', KEYS[1], currency, total})
+table.insert(writes, 2, {'HSET', KEYS[2], unpack(updates)})
+table.insert(writes, 3, {'PEXPIREAT', KEYS[1], bucket_expires_at})
+table.insert(writes, 4, {'PEXPIREAT', KEYS[2], bucket_expires_at})
+return apply_writes()

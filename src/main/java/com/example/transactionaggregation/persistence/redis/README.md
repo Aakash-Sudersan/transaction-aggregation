@@ -14,12 +14,12 @@ evicting an event marker could allow double counting.
 
 Kafka and Redis are the service's infrastructure dependencies. Redis is the sole aggregate store.
 Redis key expiration handles bucket and marker retention. See [ADR 0005](../../../../../../../../docs/adr/0005-redis-minute-bucket-aggregate.md)
-for the cutover and deferred rebuild and freshness work.
+for the cutover and bounded minute-bucket storage design.
 
 ## Writes
 
 `RedisMinuteBucketWriter.append(eventId, eventTimestamp, currencyCode, minorUnits, ingestedAt)`
-accepts validated fields. It returns `SKIPPED` for events outside `[ingestedAt - 24h, ingestedAt)`
+is the original storage test seam and accepts validated fields. It returns `SKIPPED` for events outside `[ingestedAt - 24h, ingestedAt)`
 or buckets past their Redis expiry. The script compares the eligible event’s canonical UTC
 timestamp, currency, and integer minor units against its event marker. A matching marker returns
 `DUPLICATE`, a different marker returns `CONFLICT`, and a new marker and its bucket updates return
@@ -34,9 +34,7 @@ limit, leaving the failed source record uncommitted.
 
 `RedisAggregateNamespace` identifies a generation independently of its serving or rebuilding role.
 Generation IDs are case-sensitive, 1–64 ASCII letters, digits, underscores or hyphens. The
-reserved ID `v1` identifies `RedisAggregateNamespace.LEGACY`. The original writer and reader
-methods select this namespace by default, so an upgrade can continue using existing v1 data
-without renaming or migrating keys. The explicit overloads `append(namespace, ...)` and
+reserved ID `v1` identifies `RedisAggregateNamespace.LEGACY`. The original writer and reader methods select this namespace as a storage test seam. The explicit overloads `append(namespace, ...)` and
 `currentAggregate(namespace)` select a single generation for the entire operation.
 
 For the UTC epoch minute `m` containing the event timestamp, the script uses these keys.
@@ -58,17 +56,21 @@ For any other generation ID `g`, the equivalent keys are:
 An identical event ID in distinct generations has independent deduplication and conflict
 checks. A fresh generation therefore starts empty and can receive a replay without modifying
 the legacy aggregate. All three key types use the existing expiry rules in every generation.
-There are no permanent per-generation keys in this layout. Allocate unique, never-reused IDs
+The record-aware writer also stores `history:<event-id>` with logical marker expiry, partition
+and fingerprint for seven days, supporting historical conflict evaluation. Replay coverage is
+stored in a generation-specific `replay-boundary` hash for seven days and per-partition
+`replay-conflicts:<partition>` hashes for eight days. These keys share the generation prefix.
+There are no permanent per-generation data keys in this layout. Allocate unique, never-reused IDs
 for future rebuild attempts and budget for overlapping generations until retained keys expire.
 
-PR 04.4 will integrate authoritative active-generation selection and distributed write fencing
-with the rebuild coordination primitive. Until then the default methods always serve legacy.
-Future callers must use the authoritative generation for both reader and writer, including
-markers, and bind all reads within an attempt to the same generation. Guard the selected
-generation at the atomic write boundary and coordinate promotion with that fence so stale
-writers cannot silently update a former active generation. Only a caught-up, ready generation
-may be promoted for serving. The explicit storage methods themselves confer no readiness or
-write authority.
+The Kafka handler selects the authoritative ready generation using record-aware `appendActive`.
+This path uses the record's Kafka timestamp as durable admission time and reconstructs logical
+marker history even if its serving bucket has expired. The script checks readiness and generation atomically with the marker and bucket update, including skipped
+valid records. Candidate writes via `appendCandidateBatch` use bounded Redis pipelines of individual
+lease-fenced Lua operations. The Redis credentials need SCRIPT LOAD and EVALSHA permission in
+addition to the commands used by the live writer. The owner validates every returned result
+before reading another replay batch. The API uses `currentActiveAggregate` and validates the
+generation before and after the bucket reads. Explicit storage methods are retained for storage tests.
 
 Each hash field value is `<decimal minor-unit total>|<latest ingestion time>`. The ingestion time is 17
 decimal digits for epoch seconds shifted by subtracting Java's `Instant.MIN.getEpochSecond()`,
@@ -82,7 +84,8 @@ at minute start plus 24 hours and one minute. Late events use the same fixed buc
 Each marker expires 48 hours after the original event timestamp, rounded up to a millisecond.
 This continues to detect conflicting reuse after the original bucket expires.
 
-There are up to two hashes per retained minute and one marker per retained event. Prefix storage
+There are up to two bucket hashes per retained minute and one serving marker per retained event.
+The seven-day history markers add one key per accepted ID in the retained history. Prefix storage
 grows with the number of distinct event offsets per currency, with up to 11 new fields per
 inserted event.
 
@@ -94,26 +97,31 @@ persistent string record is `status|generation|owner-token|expires-at-ms`. A mis
 `UNINITIALIZED`. `rebuilding|g|token|expiry` identifies a candidate with a lease, and
 `rebuilding|g||0` identifies an abandoned candidate. `ready|g||0` names the serving generation.
 The key itself has no TTL. The lease expires logically when the primary's `TIME` in milliseconds
-reaches its stored expiry. An expired record remains rebuilding, and inspection reports no live
+reaches its stored expiry. Lease safety assumes the authoritative primary clock does not move
+backward across a lease expiry. Keep clocks synchronized, avoid backward clock steps, and
+invalidate the control record after a primary clock rollback or failover with uncertain time. An expired record remains rebuilding, and inspection reports no live
 owner or expiry. A corrupt record or Redis error fails the operation.
 
 - `tryAcquire(ttl)` generates independent UUIDs for the candidate generation and owner token.
   It returns a lease only if there is no unexpired owner. The successful transition atomically
   records the candidate and invalidates readiness, even when the previous state was ready.
+- `tryAcquireUnavailable(ttl)` is the scheduled runtime acquisition. It atomically declines
+  acquisition when a generation is ready or another owner has a live lease.
 - `renew(lease, ttl)` renews from Redis time only if that exact candidate/token pair still owns a
   live lease. TTL is bounded to 1 ms through 10 minutes, with sub-millisecond fractions rounded down.
 - `release(lease)` abandons the candidate and consumes its live lease. Expiry and release both leave
   the aggregate unavailable. Takeover always acquires a fresh generation.
 - `markReady(lease)` consumes a live lease and records its candidate as ready in one transition.
   The caller must first establish replay completion and catch-up, then coordinate the ingestion
-  handoff. No runtime caller invokes this operation in PR 04.3.
+  handoff. The runtime overload records the drained partition boundary during promotion.
 - `inspect()` returns a snapshot of the status, generation and any live lease and expiry. It can
   establish ownership at observation time via `State.owns(lease)`. A denied transition returns
   false (or an empty acquisition result). Redis failures propagate, so a lost response leaves the
   caller uncertain whether a transition committed; inspection can resolve the current state.
 
 `redis/rebuild-control.lua` reads and validates the control record, obtains Redis server time,
-then performs at most one `SET` per transition. Candidate writers in PR 04.4 must evaluate the
+then performs one control `SET` on a successful transition. Promotion also writes the
+per-partition replay coverage in that same script. Candidate writers evaluate the
 same ownership predicate within their bucket/marker mutation script, using the control key as a
 script key: the record must be rebuilding, the stored generation and token must equal the
 candidate and owner supplied by the caller, and expiry must be strictly greater than Redis time.
@@ -124,7 +132,7 @@ Promotion uses the same live candidate/owner test. Readers must validate readine
 around their selected-generation read attempt before returning results.
 
 If Redis loses the control key, inspection reports uninitialized even when some aggregate keys
-survive, and no old lease can renew, release, write under the future fence or promote. A fresh
+survive, and no old lease can renew, release, write under the fence or promote. A fresh
 acquisition starts a new candidate. Full Redis loss likewise starts a fresh build. This protocol
 assumes a single authoritative primary, no eviction, and that partial data loss or rollback of
 Redis persistence is handled by invalidating the control record and rebuilding. UUID generation
@@ -181,7 +189,8 @@ by burst minutes, and 8.15 GiB if every minute in the retained period is at 116 
 At one million events per day, the second day of markers costs about 126 MiB in measured key bytes.
 Add headroom for expiry and key dictionaries,
 allocator fragmentation, client buffers, any persistence or replication, and producer variability.
-These estimates depend on the actual timestamp, currency, amount, and ID distributions. The sample
+These estimates predate the seven-day history markers and recovery metadata. They depend on
+the actual timestamp, currency, amount, and ID distributions. The sample
 does not establish RSS at a full retained window, concurrent Kafka and HTTP throughput, latency,
 freshness, or replay and recovery time. Issue 07 tracks those deployment measurements.
 

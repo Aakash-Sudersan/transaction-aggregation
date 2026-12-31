@@ -9,8 +9,8 @@ The endpoint is public and does not require authentication. Clients can call it 
 
 ## Response
 
-The API returns `200 OK` with an empty `totals` map and a null `last_updated_utc` when the Redis read succeeds and no stored transactions qualify. A reachable Redis store can return an empty result after data loss.
-If Redis cannot serve the aggregate, the API returns `503 Service Unavailable` with a machine-readable `redis_unavailable` code. Issue 04 tracks Kafka replay after Redis data loss. Issue 05 tracks readiness and pipeline freshness checks.
+The API returns `200 OK` with an empty `totals` map and a null `last_updated_utc` when the Redis read succeeds and no stored transactions qualify. A missing or rebuilding Redis generation returns 503 even when Redis is reachable.
+If Redis cannot serve the aggregate, the API returns `503 Service Unavailable` with a machine-readable `redis_unavailable` code. The endpoint stays unavailable until Kafka recovery promotes a ready generation. Issue 05 tracks pipeline freshness checks.
 
 ```json
 {
@@ -39,7 +39,7 @@ If Redis cannot serve the aggregate, the API returns `503 Service Unavailable` w
 | --- | --- | --- |
 | `window_start_utc` | string | UTC RFC 3339 nominal window start, inclusive. The read includes the entire UTC minute containing this timestamp. |
 | `window_end_utc` | string | UTC RFC 3339 request-time boundary, exclusive. Future-dated events are not included. |
-| `last_updated_utc` | string or `null` | UTC ingestion time of the newest event included in the result; `null` when no transactions qualify. |
+| `last_updated_utc` | string or `null` | UTC Kafka admission timestamp of the newest admitted event included in the result; `null` when no transactions qualify. |
 | `calculated_at_utc` | string | UTC RFC 3339 calculation time, equal to `window_end_utc`. |
 | `totals` | object | Map from uppercase ISO 4217 currency code to an exact decimal-string total in plain notation, with no exponent and unnecessary trailing zeroes removed. No currency conversion is performed. |
 

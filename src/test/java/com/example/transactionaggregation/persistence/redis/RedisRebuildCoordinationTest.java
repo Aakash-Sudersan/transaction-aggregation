@@ -8,7 +8,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.time.Duration;
+import java.time.Instant;
+import java.math.BigInteger;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -113,6 +116,8 @@ class RedisRebuildCoordinationTest {
         assertThat(first.renew(expired, TTL)).isFalse();
         assertThat(first.release(expired)).isFalse();
         assertThat(first.markReady(expired)).isFalse();
+        assertThat(first.markReady(expired, Map.of(0, 12L))).isFalse();
+        assertThat(redis.hasKey(expired.candidate().keyPrefix() + "replay-boundary")).isFalse();
         var newOwner = second.tryAcquire(TTL).orElseThrow();
         assertThat(newOwner.candidate()).isNotEqualTo(expired.candidate());
         assertThat(newOwner.token()).isNotEqualTo(expired.token());
@@ -198,6 +203,98 @@ class RedisRebuildCoordinationTest {
             restrictedConnection.destroy();
             REDIS.execInContainer("redis-cli", "ACL", "DELUSER", "control-reader");
         }
+    }
+
+    @Test
+    void automaticRecoveryCannotInvalidateReadyGeneration() {
+        var lease = first.tryAcquireUnavailable(TTL).orElseThrow();
+        assertThat(second.tryAcquireUnavailable(TTL)).isEmpty();
+        assertThat(first.markReady(lease)).isTrue();
+        assertThat(second.tryAcquireUnavailable(TTL)).isEmpty();
+        assertThat(second.inspect().generation()).isEqualTo(lease.candidate());
+    }
+
+    @Test
+    void noncanonicalOwnerIsRejected() {
+        redis.opsForValue().set(CONTROL_KEY,
+                "rebuilding|g|AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA|9999999999999");
+        assertThatThrownBy(first::inspect).isInstanceOf(DataAccessException.class);
+        assertThatThrownBy(() -> first.tryAcquire(TTL)).isInstanceOf(DataAccessException.class);
+    }
+
+    @Test
+    void validRecordsAndCandidateMutationsAreFencedAcrossOwnershipChanges() {
+        var writer = new RedisMinuteBucketWriter(redis);
+        Instant now = Instant.now();
+        Instant eventTime = now.minusSeconds(120);
+        assertThatThrownBy(() -> writer.appendActive("missing", eventTime, "USD", BigInteger.ONE, now))
+                .isInstanceOf(RedisWriteFailedException.class);
+        var old = first.tryAcquire(TTL).orElseThrow();
+        assertThatThrownBy(() -> writer.appendActive("future", now, "USD", BigInteger.ONE, now))
+                .isInstanceOf(RedisWriteFailedException.class);
+        var forged = new RedisRebuildCoordination.Lease(old.candidate(), UUID.randomUUID());
+        assertThatThrownBy(() -> writer.appendCandidate(forged, "forged", eventTime, "USD", BigInteger.ONE, now))
+                .isInstanceOf(RedisWriteFailedException.class);
+        assertThat(writer.appendCandidate(old, "candidate", eventTime, "USD", BigInteger.ONE, now))
+                .isEqualTo(RedisMinuteBucketWriter.AppendResult.INSERTED);
+        assertThat(first.markReady(old)).isTrue();
+        assertThatThrownBy(() -> writer.appendCandidate(old, "promoted", eventTime, "USD", BigInteger.ONE, now))
+                .isInstanceOf(RedisWriteFailedException.class);
+        assertThat(writer.appendActive("candidate", eventTime, "USD", BigInteger.ONE, now))
+                .isEqualTo(RedisMinuteBucketWriter.AppendResult.DUPLICATE);
+        assertThat(writer.appendActive("ignored", now, "USD", BigInteger.ONE, now))
+                .isEqualTo(RedisMinuteBucketWriter.AppendResult.SKIPPED);
+        var next = second.tryAcquire(TTL).orElseThrow();
+        assertThatThrownBy(() -> writer.appendActive(old.candidate(), "stale", eventTime, "USD", BigInteger.ONE, now))
+                .isInstanceOf(RedisWriteFailedException.class);
+        assertThatThrownBy(() -> writer.appendActive(old.candidate(), "stale-skip", now, "USD", BigInteger.ONE, now))
+                .isInstanceOf(RedisWriteFailedException.class);
+        redis.delete(CONTROL_KEY);
+        assertThatThrownBy(() -> writer.appendCandidate(next, "lost", eventTime, "USD", BigInteger.ONE, now))
+                .isInstanceOf(RedisWriteFailedException.class);
+        for (String id : List.of("forged", "promoted", "stale", "stale-skip", "ignored")) {
+            assertThat(redis.hasKey(RedisMinuteBucket.markerKey(old.candidate(), id))).isFalse();
+        }
+        assertThat(redis.hasKey(RedisMinuteBucket.markerKey(next.candidate(), "lost"))).isFalse();
+    }
+
+    @Test
+    void liveConflictKeepsDltOutcomeAndReplayFailsClosedOnCrossPartitionReuse() {
+        var writer = new RedisMinuteBucketWriter(redis);
+        Instant now = Instant.ofEpochMilli(Instant.now().toEpochMilli());
+        Instant eventTime = now.minusSeconds(10);
+        var active = first.tryAcquire(TTL).orElseThrow();
+        assertThat(first.markReady(active)).isTrue();
+        assertThat(writer.appendActive("cross", eventTime, "USD", BigInteger.ONE, now, 0, 1L))
+                .isEqualTo(RedisMinuteBucketWriter.AppendResult.INSERTED);
+        assertThat(writer.appendActive("cross", eventTime, "USD", BigInteger.TWO, now, 1, 1L))
+                .isEqualTo(RedisMinuteBucketWriter.AppendResult.CONFLICT);
+        var candidate = second.tryAcquire(TTL).orElseThrow();
+        assertThatThrownBy(() -> writer.appendCandidateBatch(candidate, List.of(
+                new RedisMinuteBucketWriter.CandidateRecord("cross", eventTime, "USD", BigInteger.ONE, now, 0, 1L),
+                new RedisMinuteBucketWriter.CandidateRecord("cross", eventTime, "USD", BigInteger.TWO, now, 1, 1L))))
+                .isInstanceOf(RedisWriteFailedException.class);
+        assertThat(second.inspect().status()).isEqualTo(REBUILDING);
+        assertThat(second.release(candidate)).isTrue();
+    }
+
+    @Test
+    void expiredCandidateCannotWriteEvenWithoutTakeover() {
+        var lease = first.tryAcquire(Duration.ofMillis(1)).orElseThrow();
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (first.inspect().owner() != null && System.nanoTime() < deadline) {
+            Thread.onSpinWait();
+        }
+        assertThat(first.inspect().owner()).isNull();
+        var writer = new RedisMinuteBucketWriter(redis);
+        Instant now = Instant.now();
+        assertThatThrownBy(() -> writer.appendCandidate(lease, "expired", now.minusSeconds(10),
+                "USD", BigInteger.ONE, now)).isInstanceOf(RedisWriteFailedException.class);
+        assertThatThrownBy(() -> writer.appendCandidateBatch(lease, List.of(
+                new RedisMinuteBucketWriter.CandidateRecord("expired-batch", now.minusSeconds(10),
+                        "USD", BigInteger.ONE, now, 0, 1L)))).isInstanceOf(RedisWriteFailedException.class);
+        assertThat(redis.hasKey(RedisMinuteBucket.markerKey(lease.candidate(), "expired"))).isFalse();
+        assertThat(redis.hasKey(RedisMinuteBucket.markerKey(lease.candidate(), "expired-batch"))).isFalse();
     }
 
     @Test

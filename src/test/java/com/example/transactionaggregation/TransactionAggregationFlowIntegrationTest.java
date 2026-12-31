@@ -3,11 +3,14 @@ package com.example.transactionaggregation;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
+import java.math.BigInteger;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -33,6 +36,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import com.example.transactionaggregation.persistence.redis.RedisMinuteBucketWriter;
+import com.example.transactionaggregation.persistence.redis.RedisRebuildCoordination;
 import com.example.transactionaggregation.persistence.redis.RedisMinuteBucketWriter.AppendResult;
 import com.example.transactionaggregation.persistence.redis.RedisWriteFailedException;
 import org.apache.kafka.clients.admin.Admin;
@@ -89,6 +93,7 @@ import tools.jackson.databind.json.JsonMapper;
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
         "app.kafka.listener.enabled=true",
+        "app.kafka.rebuild.enabled=false",
         "app.kafka.completed-topic=completed-transactions"
 })
 class TransactionAggregationFlowIntegrationTest {
@@ -131,6 +136,8 @@ class TransactionAggregationFlowIntegrationTest {
     @LocalServerPort
     private int port;
 
+    private String generationPrefix;
+
     @BeforeEach
     void clearAggregate() {
         clock.fixedTime = null;
@@ -138,6 +145,10 @@ class TransactionAggregationFlowIntegrationTest {
             connection.serverCommands().flushDb();
             return null;
         });
+        var coordination = new RedisRebuildCoordination(redisTemplate);
+        var lease = coordination.tryAcquire(Duration.ofSeconds(30)).orElseThrow();
+        assertThat(coordination.markReady(lease)).isTrue();
+        generationPrefix = "transaction:aggregate:v1:generation:" + lease.candidate().generation() + ":";
     }
 
     @Test
@@ -207,8 +218,8 @@ class TransactionAggregationFlowIntegrationTest {
         String eventId = key + "-uncertain";
         Instant eventTime = Instant.now().truncatedTo(ChronoUnit.MINUTES).minusSeconds(10);
         OffsetDateTime eventTimestamp = eventTime.atOffset(ZoneOffset.UTC);
-        String markerKey = "transaction:aggregate:v1:event:" + eventId;
-        String bucketKey = "transaction:aggregate:v1:minute:" + Math.floorDiv(eventTime.getEpochSecond(), 60);
+        String markerKey = generationPrefix + "event:" + eventId;
+        String bucketKey = generationPrefix + "minute:" + Math.floorDiv(eventTime.getEpochSecond(), 60);
         CountDownLatch releaseFailure = new CountDownLatch(1);
         CountDownLatch releaseRetry = new CountDownLatch(1);
         CompletableFuture<ObservedAppend> firstAttempt = new CompletableFuture<>();
@@ -240,7 +251,7 @@ class TransactionAggregationFlowIntegrationTest {
                 retryAttempt.complete(new ObservedAppend(result, ingestionTime));
                 assertThat(releaseRetry.await(30, TimeUnit.SECONDS)).isTrue();
                 return result;
-            }).when(writer).append(eq(eventId), any(), any(), any(), any());
+            }).when(writer).appendActive(eq(eventId), any(), any(), any(), any(), anyInt(), anyLong());
 
             // Publish exactly once. The container must redeliver this broker record itself.
             RecordMetadata uncertain = publishRawPayload(key, producerPayload(eventId, eventTimestamp, "0.66"));
@@ -264,7 +275,7 @@ class TransactionAggregationFlowIntegrationTest {
                 releaseFailure.countDown();
                 ObservedAppend retry = retryAttempt.get(15, TimeUnit.SECONDS);
                 assertThat(retry.result()).isEqualTo(AppendResult.DUPLICATE);
-                assertThat(retry.ingestedAt()).isAfter(firstIngestion);
+                assertThat(retry.ingestedAt()).isEqualTo(firstIngestion);
                 assertThat(ambiguousDeliveries).hasSize(2).allSatisfy(record -> {
                     assertThat(record.topic()).isEqualTo(uncertain.topic());
                     assertThat(record.partition()).isEqualTo(uncertain.partition());
@@ -279,7 +290,7 @@ class TransactionAggregationFlowIntegrationTest {
                 releaseRetry.countDown();
                 await().atMost(Duration.ofSeconds(15)).untilAsserted(() ->
                         assertThat(committedOffset(admin, sourcePartition)).isEqualTo(uncertain.offset() + 1));
-                verify(writer, times(2)).append(eq(eventId), any(), any(), any(), any());
+                verify(writer, times(2)).appendActive(eq(eventId), any(), any(), any(), any(), anyInt(), anyLong());
                 JsonNode afterRetry = JSON.readTree(readAggregate());
                 assertThat(afterRetry.path("totals")).isEqualTo(accepted.path("totals"));
                 assertThat(afterRetry.path("last_updated_utc")).isEqualTo(accepted.path("last_updated_utc"));
@@ -540,7 +551,7 @@ class TransactionAggregationFlowIntegrationTest {
         // Give the phases room to complete before Redis observes the next real UTC minute.
         await().atMost(Duration.ofSeconds(40)).until(() -> Instant.now().getEpochSecond() % 60 < 30);
         Instant minute = Instant.now().truncatedTo(ChronoUnit.MINUTES);
-        Instant windowEnd = minute.plusSeconds(20).plusNanos(123456789);
+        Instant windowEnd = minute.plusSeconds(20).plusMillis(123);
         Instant windowStart = windowEnd.minus(Duration.ofHours(24));
         Instant firstIngestion = windowEnd.minusSeconds(2);
         clock.fixedTime = firstIngestion;
@@ -580,6 +591,44 @@ class TransactionAggregationFlowIntegrationTest {
     }
 
     @Test
+    @Order(4)
+    void validRecordsRemainRetryableUntilAnAuthoritativeGenerationIsReady() throws Exception {
+        String id = "fenced-" + UUID.randomUUID();
+        OffsetDateTime timestamp = Instant.now().minusSeconds(5).atOffset(ZoneOffset.UTC);
+        var coordination = new RedisRebuildCoordination(redisTemplate);
+        try (Admin admin = Admin.create(Map.of(AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG,
+                kafka.getBootstrapServers()))) {
+            RecordMetadata baseline = publishRawPayload(id, producerPayload(id, timestamp, "1.00"));
+            TopicPartition partition = new TopicPartition(baseline.topic(), baseline.partition());
+            long baselineEnd = baseline.offset() + 1;
+            await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> {
+                assertThat(committedOffset(admin, partition)).isEqualTo(baselineEnd);
+                assertEqualsTotal("USD", "1");
+            });
+
+            redisTemplate.delete(RedisRebuildCoordination.CONTROL_KEY);
+            RecordMetadata next = publishRawPayload(id, producerPayload(id + "-new", timestamp, "2.00"));
+            assertThat(next.offset()).isEqualTo(baselineEnd);
+            var lease = coordination.tryAcquireUnavailable(Duration.ofSeconds(30)).orElseThrow();
+            try {
+                await().during(Duration.ofSeconds(3)).atMost(Duration.ofSeconds(10)).untilAsserted(() -> {
+                    assertThat(committedOffset(admin, partition)).isEqualTo(baselineEnd);
+                    assertThat(requestAggregate().statusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE.value());
+                });
+                assertThat(writer.appendCandidate(lease, id, timestamp.toInstant(), "USD", BigInteger.valueOf(100),
+                        Instant.now())).isEqualTo(AppendResult.INSERTED);
+                assertThat(coordination.markReady(lease)).isTrue();
+                await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> {
+                    assertThat(committedOffset(admin, partition)).isEqualTo(next.offset() + 1);
+                    assertEqualsTotal("USD", "3");
+                });
+            } finally {
+                coordination.release(lease);
+            }
+        }
+    }
+
+    @Test
     @Order(Integer.MAX_VALUE)
     void returnsServiceUnavailableWhenRedisCannotBeReached() throws Exception {
         redis.stop();
@@ -593,7 +642,7 @@ class TransactionAggregationFlowIntegrationTest {
     }
 
     private boolean markerExists(String eventId) {
-        return redisTemplate.hasKey("transaction:aggregate:v1:event:" + eventId);
+        return redisTemplate.hasKey(generationPrefix + "event:" + eventId);
     }
 
     private void publishTransaction(String eventId, Instant timestamp, String currency, String amount) throws Exception {
@@ -617,7 +666,8 @@ class TransactionAggregationFlowIntegrationTest {
     }
 
     private RecordMetadata publishRawPayload(String key, byte[] payload) throws Exception {
-        return deadLetterKafkaTemplate.send(COMPLETED_TOPIC, key, payload).get(10, TimeUnit.SECONDS).getRecordMetadata();
+        return deadLetterKafkaTemplate.send(new ProducerRecord<>(COMPLETED_TOPIC, null, clock.instant().toEpochMilli(),
+                key, payload)).get(10, TimeUnit.SECONDS).getRecordMetadata();
     }
 
     private void assertEqualsTotal(String currency, String expected) throws Exception {

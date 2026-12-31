@@ -21,3 +21,5 @@ app:
     completed-topic: ${KAFKA_COMPLETED_TOPIC:completed-transactions}
     listener:
       enabled: ${KAFKA_LISTENER_ENABLED:true}
+    rebuild:
+      enabled: ${KAFKA_REBUILD_ENABLED:true}
