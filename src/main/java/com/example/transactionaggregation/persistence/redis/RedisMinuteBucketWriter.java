@@ -1,11 +1,9 @@
 package com.example.transactionaggregation.persistence.redis;
 
 import java.math.BigInteger;
-import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.List;
-import java.util.Locale;
 import java.util.Objects;
 
 import org.springframework.core.io.ClassPathResource;
@@ -14,7 +12,6 @@ import org.springframework.data.redis.core.script.DefaultRedisScript;
 
 /** Standalone writer for validated transactions. See README.md for the Redis storage contract. */
 public final class RedisMinuteBucketWriter {
-    private static final Duration WINDOW = Duration.ofHours(24);
     private static final DefaultRedisScript<Long> APPEND = new DefaultRedisScript<>();
 
     static {
@@ -34,21 +31,15 @@ public final class RedisMinuteBucketWriter {
      */
     public boolean append(String eventId, Instant eventTimestamp, String currencyCode,
                           BigInteger minorUnits, Instant ingestedAt) {
-        if (eventTimestamp.isBefore(ingestedAt.minus(WINDOW)) || !eventTimestamp.isBefore(ingestedAt)) {
+        if (eventTimestamp.isBefore(ingestedAt.minus(RedisMinuteBucket.WINDOW)) || !eventTimestamp.isBefore(ingestedAt)) {
             return false;
         }
 
         Instant minute = eventTimestamp.truncatedTo(ChronoUnit.MINUTES);
-        long expiresAt = minute.plus(1, ChronoUnit.MINUTES).plus(WINDOW).toEpochMilli();
-        String offset = String.format(Locale.ROOT, "%011d", Duration.between(minute, eventTimestamp).toNanos());
-        String key = "transaction:aggregate:v1:minute:" + minute.getEpochSecond() / 60;
-        Long applied = redis.execute(APPEND, List.of(key, key + ":prefix"),
-                currencyCode, minorUnits.toString(), encodeTimestamp(ingestedAt), offset, Long.toString(expiresAt));
+        long expiresAt = minute.plus(1, ChronoUnit.MINUTES).plus(RedisMinuteBucket.WINDOW).toEpochMilli();
+        Long applied = redis.execute(APPEND, List.of(RedisMinuteBucket.summaryKey(minute), RedisMinuteBucket.prefixKey(minute)),
+                currencyCode, minorUnits.toString(), RedisMinuteBucket.encodeTimestamp(ingestedAt),
+                RedisMinuteBucket.offset(minute, eventTimestamp), Long.toString(expiresAt));
         return Objects.requireNonNull(applied, "Redis did not return a write result for event " + eventId) == 1L;
-    }
-
-    private static String encodeTimestamp(Instant timestamp) {
-        long shiftedSeconds = timestamp.getEpochSecond() - Instant.MIN.getEpochSecond();
-        return String.format(Locale.ROOT, "%017d%09d", shiftedSeconds, timestamp.getNano());
     }
 }
