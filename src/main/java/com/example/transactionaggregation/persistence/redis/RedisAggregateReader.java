@@ -11,6 +11,7 @@ import java.util.Currency;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
 import java.util.function.LongSupplier;
@@ -51,6 +52,12 @@ public final class RedisAggregateReader {
      * The captured window end also serves as the calculation time.
      */
     public Result currentAggregate() {
+        return currentAggregate(RedisAggregateNamespace.LEGACY);
+    }
+
+    /** Reads the rolling aggregate for the selected generation. */
+    public Result currentAggregate(RedisAggregateNamespace namespace) {
+        Objects.requireNonNull(namespace, "namespace");
         try {
             for (int attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
                 Instant windowEnd = clock.instant();
@@ -61,8 +68,8 @@ public final class RedisAggregateReader {
                     continue;
                 }
 
-                List<Object> summaries = readSummaries(windowStart.truncatedTo(ChronoUnit.MINUTES), endMinute);
-                List<?> prefixes = windowEnd.equals(endMinute) ? List.of() : readPrefixes(endMinute, windowEnd);
+                List<Object> summaries = readSummaries(namespace, windowStart.truncatedTo(ChronoUnit.MINUTES), endMinute);
+                List<?> prefixes = windowEnd.equals(endMinute) ? List.of() : readPrefixes(namespace, endMinute, windowEnd);
                 if (redisEpochMinute.getAsLong() == expectedMinute) {
                     return summarize(windowStart, windowEnd, summaries, prefixes);
                 }
@@ -73,17 +80,17 @@ public final class RedisAggregateReader {
         throw new RedisAggregateUnavailableException("Redis minute did not match the read window in three attempts");
     }
 
-    private List<Object> readSummaries(Instant firstMinute, Instant endMinute) {
+    private List<Object> readSummaries(RedisAggregateNamespace namespace, Instant firstMinute, Instant endMinute) {
         return redis.executePipelined((RedisCallback<Void>) connection -> {
             var hashes = connection.hashCommands();
             for (Instant minute = firstMinute; minute.isBefore(endMinute); minute = minute.plus(1, ChronoUnit.MINUTES)) {
-                hashes.hGetAll(redis.getStringSerializer().serialize(RedisMinuteBucket.summaryKey(minute)));
+                hashes.hGetAll(redis.getStringSerializer().serialize(RedisMinuteBucket.summaryKey(namespace, minute)));
             }
             return null;
         });
     }
 
-    private List<?> readPrefixes(Instant endMinute, Instant windowEnd) {
+    private List<?> readPrefixes(RedisAggregateNamespace namespace, Instant endMinute, Instant windowEnd) {
         String cutoff = RedisMinuteBucket.offset(endMinute, windowEnd);
         List<String> prefixes = new ArrayList<>();
         // Each selected prefix differs from the cutoff first at a smaller digit.
@@ -94,7 +101,7 @@ public final class RedisAggregateReader {
             }
         }
         return redis.execute(READ_PREFIXES,
-                List.of(RedisMinuteBucket.summaryKey(endMinute), RedisMinuteBucket.prefixKey(endMinute)),
+                List.of(RedisMinuteBucket.summaryKey(namespace, endMinute), RedisMinuteBucket.prefixKey(namespace, endMinute)),
                 prefixes.toArray());
     }
 

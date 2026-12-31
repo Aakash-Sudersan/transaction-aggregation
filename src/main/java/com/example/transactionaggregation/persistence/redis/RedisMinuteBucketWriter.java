@@ -5,6 +5,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.List;
+import java.util.Objects;
 
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -34,6 +35,13 @@ public final class RedisMinuteBucketWriter {
      */
     public AppendResult append(String eventId, Instant eventTimestamp, String currencyCode,
                                BigInteger minorUnits, Instant ingestedAt) {
+        return append(RedisAggregateNamespace.LEGACY, eventId, eventTimestamp, currencyCode, minorUnits, ingestedAt);
+    }
+
+    /** Applies an eligible event within the selected generation, including its deduplication marker. */
+    public AppendResult append(RedisAggregateNamespace namespace, String eventId, Instant eventTimestamp,
+                               String currencyCode, BigInteger minorUnits, Instant ingestedAt) {
+        Objects.requireNonNull(namespace, "namespace");
         if (eventTimestamp.isBefore(ingestedAt.minus(RedisMinuteBucket.WINDOW)) || !eventTimestamp.isBefore(ingestedAt)) {
             return AppendResult.SKIPPED;
         }
@@ -47,8 +55,8 @@ public final class RedisMinuteBucketWriter {
         Long result;
         try {
             result = redis.execute(APPEND,
-                    List.of(RedisMinuteBucket.summaryKey(minute), RedisMinuteBucket.prefixKey(minute),
-                            "transaction:aggregate:v1:event:" + eventId),
+                    List.of(RedisMinuteBucket.summaryKey(namespace, minute), RedisMinuteBucket.prefixKey(namespace, minute),
+                            RedisMinuteBucket.markerKey(namespace, eventId)),
                     currencyCode, amount, RedisMinuteBucket.encodeTimestamp(ingestedAt),
                     RedisMinuteBucket.offset(minute, eventTimestamp), Long.toString(bucketExpiresAt),
                     Long.toString(markerExpiresAt), fingerprint);

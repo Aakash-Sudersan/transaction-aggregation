@@ -93,6 +93,66 @@ class RedisAggregateReaderTest {
     }
 
     @Test
+    void isolatesBothMinuteHashesAndEventMarkersAcrossGenerations() throws Exception {
+        var rebuilding = new RedisAggregateNamespace("rebuild-01");
+        var other = new RedisAggregateNamespace("rebuild-02");
+        Instant end = minute.plusSeconds(30);
+        Instant fullMinute = minute.minusSeconds(60);
+        Instant ingestion = end.plusNanos(1);
+        Instant partial = end.minusNanos(1);
+        var reader = readerAt(end);
+
+        append("shared-full", fullMinute, "USD", BigInteger.valueOf(100), end);
+        append("shared-partial", partial, "EUR", BigInteger.valueOf(200), end);
+        assertThat(reader.currentAggregate(rebuilding).totals()).isEmpty();
+
+        var inserted = RedisMinuteBucketWriter.AppendResult.INSERTED;
+        var duplicate = RedisMinuteBucketWriter.AppendResult.DUPLICATE;
+        var conflict = RedisMinuteBucketWriter.AppendResult.CONFLICT;
+        assertThat(writer.append(rebuilding, "shared-full", fullMinute, "USD", BigInteger.valueOf(300), ingestion))
+                .isEqualTo(inserted);
+        assertThat(writer.append(rebuilding, "shared-partial", partial, "EUR", BigInteger.valueOf(400), ingestion))
+                .isEqualTo(inserted);
+        assertThat(writer.append(rebuilding, "at-cutoff", end, "JPY", BigInteger.TEN, ingestion))
+                .isEqualTo(inserted);
+        assertThat(writer.append(rebuilding, "shared-full", fullMinute, "USD", BigInteger.valueOf(300), ingestion))
+                .isEqualTo(duplicate);
+        assertThat(writer.append(rebuilding, "shared-full", minute, "USD", BigInteger.valueOf(300), ingestion))
+                .isEqualTo(conflict);
+        assertThat(writer.append("shared-full", fullMinute, "USD", BigInteger.valueOf(100), ingestion))
+                .isEqualTo(duplicate);
+        assertThat(writer.append("shared-full", fullMinute, "USD", BigInteger.valueOf(300), ingestion))
+                .isEqualTo(conflict);
+
+        assertThat(reader.currentAggregate().totals()).containsExactlyInAnyOrderEntriesOf(Map.of("USD", "1", "EUR", "2"));
+        assertThat(reader.currentAggregate().lastUpdatedAt()).isEqualTo(end);
+        assertThat(reader.currentAggregate(RedisAggregateNamespace.LEGACY)).isEqualTo(reader.currentAggregate());
+        assertThat(reader.currentAggregate(rebuilding).totals()).containsExactlyInAnyOrderEntriesOf(Map.of("USD", "3", "EUR", "4"));
+        assertThat(reader.currentAggregate(rebuilding).lastUpdatedAt()).isEqualTo(ingestion);
+        assertThat(reader.currentAggregate(other).totals()).isEmpty();
+        assertThat(reader.currentAggregate(other).lastUpdatedAt()).isNull();
+
+        // Assert literal keys and their absolute expiry rather than deriving expectations from production helpers.
+        for (String prefix : List.of("transaction:aggregate:v1:", "transaction:aggregate:v1:generation:rebuild-01:")) {
+            for (Instant eventMinute : List.of(fullMinute, minute)) {
+                String summary = prefix + "minute:" + epochMinute(eventMinute);
+                long bucketExpiry = eventMinute.plus(1441, ChronoUnit.MINUTES).toEpochMilli();
+                assertExpiry(summary, bucketExpiry);
+                assertExpiry(summary + ":prefix", bucketExpiry);
+            }
+            assertExpiry(prefix + "event:shared-full", fullMinute.plus(48, ChronoUnit.HOURS).toEpochMilli());
+            assertExpiry(prefix + "event:shared-partial", partial.plus(48, ChronoUnit.HOURS).plusNanos(999_999).toEpochMilli());
+        }
+        assertThat(redis.hasKey("transaction:aggregate:v1:event:at-cutoff")).isFalse();
+    }
+
+    private static void assertExpiry(String key, long expectedExpiry) throws Exception {
+        var result = REDIS.execInContainer("redis-cli", "--raw", "PEXPIRETIME", key);
+        assertThat(result.getExitCode()).isZero();
+        assertThat(result.getStdout().strip()).isEqualTo(Long.toString(expectedExpiry));
+    }
+
+    @Test
     void roundsDownOnlyTheLowerBoundaryAndBatchesExactlyTheFullMinuteReads() {
         Instant end = minute.plusSeconds(41);
         Instant firstMinute = minute.minus(24, ChronoUnit.HOURS);
@@ -167,7 +227,7 @@ class RedisAggregateReaderTest {
         when(clock.instant()).thenReturn(end, newEnd);
         AtomicInteger clockReads = new AtomicInteger();
         StringRedisTemplate observed = spy(redis);
-        String oldestKey = RedisMinuteBucket.summaryKey(oldest);
+        String oldestKey = RedisMinuteBucket.summaryKey(RedisAggregateNamespace.LEGACY, oldest);
         doAnswer(invocation -> {
             if (clockReads.get() == 1) {
                 assertThat(redis.hasKey(oldestKey)).isTrue();
