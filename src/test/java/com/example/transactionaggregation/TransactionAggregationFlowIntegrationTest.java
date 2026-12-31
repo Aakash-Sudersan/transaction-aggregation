@@ -8,11 +8,11 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
-import java.math.BigDecimal;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Duration;
@@ -21,7 +21,6 @@ import java.time.OffsetDateTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
-import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -32,7 +31,6 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.function.Predicate;
 
 import com.example.transactionaggregation.persistence.redis.RedisMinuteBucketWriter;
 import com.example.transactionaggregation.persistence.redis.RedisMinuteBucketWriter.AppendResult;
@@ -336,42 +334,55 @@ class TransactionAggregationFlowIntegrationTest {
     void duplicateIsANoOpAndConflictGoesToDeadLetterWhileValidEventsContinue() throws Exception {
         String eventId = "redelivery-" + UUID.randomUUID();
         OffsetDateTime eventTimestamp = Instant.now().minusSeconds(5).atOffset(ZoneOffset.UTC);
-        publishRawPayload(eventId, producerPayload(eventId, eventTimestamp, "12.34"));
-        await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> assertEqualsTotal("USD", "12.34"));
-        JsonNode original = JSON.readTree(readAggregate());
+        try (Admin admin = Admin.create(Map.of(AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG,
+                kafka.getBootstrapServers()))) {
+            ensureDeadLetterTopic(admin);
+            TopicPartition deadLetterPartition = new TopicPartition(DEAD_LETTER_TOPIC, 0);
+            long deadLetterEnd = endOffset(admin, deadLetterPartition);
+            byte[] originalPayload = producerPayload(eventId, eventTimestamp, "12.34");
+            RecordMetadata baseline = publishRawPayload(eventId, originalPayload);
+            awaitCommitted(admin, baseline);
+            assertEqualsTotal("USD", "12.34");
+            JsonNode original = JSON.readTree(readAggregate());
 
-        publishRawPayload(eventId, producerPayload(eventId,
-                eventTimestamp.withOffsetSameInstant(ZoneOffset.ofHours(5)), "12.3400"));
-        publishRawPayload(eventId, producerPayload(eventId, eventTimestamp, "99.00"));
+            publishRawPayload(eventId, originalPayload);
+            RecordMetadata equivalent = publishRawPayload(eventId, producerPayload(eventId,
+                    eventTimestamp.withOffsetSameInstant(ZoneOffset.ofHours(5)), "12.3400"));
+            awaitCommitted(admin, equivalent);
+            assertThat(endOffset(admin, deadLetterPartition)).isEqualTo(deadLetterEnd);
 
-        var deadLetter = readDeadLetterRecord(value -> new String(value, StandardCharsets.UTF_8).contains(eventId));
-        assertThat(new String(deadLetter.value(), StandardCharsets.UTF_8)).contains(eventId, "99.00");
-        assertThat(new String(deadLetter.headers().lastHeader(KafkaHeaders.DLT_EXCEPTION_MESSAGE).value(),
-                StandardCharsets.UTF_8)).contains(eventId);
-        JsonNode afterRedelivery = JSON.readTree(readAggregate());
-        assertThat(afterRedelivery.path("last_updated_utc")).isEqualTo(original.path("last_updated_utc"));
-        assertThat(afterRedelivery.path("totals")).isEqualTo(original.path("totals"));
+            byte[] conflictPayload = """
+                    {
+                       "event_id": "%s", "event_timestamp": "%s",
+                       "currency": "USD", "amount": "99.0000",
+                       "producer_context": {"source": "checkout"}
+                    }
+                    """.formatted(eventId, eventTimestamp.withOffsetSameInstant(ZoneOffset.ofHours(5)))
+                    .getBytes(StandardCharsets.UTF_8);
+            RecordMetadata conflict = publishRawPayload(eventId, conflictPayload);
+            assertDeadLetter(eventId, conflict, conflictPayload,
+                    "Event ID was reused with different transaction content: " + eventId);
+            awaitCommitted(admin, conflict);
+            assertThat(endOffset(admin, deadLetterPartition)).isEqualTo(deadLetterEnd + 1);
+            JsonNode afterRedelivery = JSON.readTree(readAggregate());
+            assertThat(afterRedelivery.path("last_updated_utc")).isEqualTo(original.path("last_updated_utc"));
+            assertThat(afterRedelivery.path("totals")).isEqualTo(original.path("totals"));
 
-        String followUpId = eventId + "-follow-up";
-        publishRawPayload(eventId, producerPayload(followUpId, eventTimestamp, "0.66"));
-        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertEqualsTotal("USD", "13"));
+            String followUpId = eventId + "-follow-up";
+            RecordMetadata followUp = publishRawPayload(eventId, producerPayload(followUpId, eventTimestamp, "0.66"));
+            awaitCommitted(admin, followUp);
+            assertEqualsTotal("USD", "13");
+            assertThat(endOffset(admin, deadLetterPartition)).isEqualTo(deadLetterEnd + 1);
+        }
     }
 
     @Test
     void rejectsExcessPrecisionFromProducerJsonAndContinuesIngesting() throws Exception {
         String eventId = "integration-" + UUID.randomUUID();
         OffsetDateTime eventTimestamp = Instant.now().minusSeconds(5).atOffset(ZoneOffset.ofHoursMinutes(5, 30));
-        publishRawPayload(eventId, producerPayload(eventId, eventTimestamp, "12.345"));
-
-        ConsumerRecord<String, byte[]> deadLetter = readDeadLetterRecord(value ->
-                new String(value, StandardCharsets.UTF_8).contains(eventId));
-        JsonNode rejectedEvent = JSON.readTree(deadLetter.value());
-        assertThat(rejectedEvent.path("event_id").asString()).isEqualTo(eventId);
-        assertThat(new BigDecimal(rejectedEvent.path("amount").asString())).isEqualByComparingTo("12.345");
-        var reason = deadLetter.headers().lastHeader(KafkaHeaders.DLT_EXCEPTION_MESSAGE);
-        assertThat(reason).isNotNull();
-        assertThat(new String(reason.value(), StandardCharsets.UTF_8))
-                .contains("Transaction amount exceeds the currency minor-unit precision");
+        byte[] payload = producerPayload(eventId, eventTimestamp, "12.345");
+        RecordMetadata source = publishRawPayload(eventId, payload);
+        assertDeadLetter(eventId, source, payload, "Transaction amount exceeds the currency minor-unit precision");
 
         JsonNode empty = JSON.readTree(readAggregate());
         assertThat(empty.path("totals").isObject()).isTrue();
@@ -379,17 +390,57 @@ class TransactionAggregationFlowIntegrationTest {
         assertThat(empty.path("last_updated_utc").isNull()).isTrue();
 
         String validEventId = "integration-" + UUID.randomUUID();
-        publishRawPayload(validEventId, producerPayload(validEventId, eventTimestamp, "12.3400"));
+        publishRawPayload(eventId, producerPayload(validEventId, eventTimestamp, "12.3400"));
         await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> assertEqualsTotal("USD", "12.34"));
     }
 
     @Test
     void malformedKafkaPayloadIsDeadLetteredWithItsOriginalBytes() throws Exception {
+        String key = "bad-payload-" + UUID.randomUUID();
         byte[] malformedPayload = "{not-json".getBytes(StandardCharsets.UTF_8);
-        publishRawPayload("bad-payload", malformedPayload);
+        RecordMetadata source = publishRawPayload(key, malformedPayload);
+        assertDeadLetter(key, source, malformedPayload, "Cannot decode transaction event JSON");
+        publishRawPayload(key, producerPayload(key, Instant.now().minusSeconds(5).atOffset(ZoneOffset.UTC), "1.23"));
+        await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> assertEqualsTotal("USD", "1.23"));
+    }
 
-        assertThat(readDeadLetterRecord(value -> Arrays.equals(value, malformedPayload)).value())
-                .containsExactly(malformedPayload);
+    @Test
+    void rejectsIncompleteAndEmptyEventsIncludingNullKafkaValues() throws Exception {
+        String key = "incomplete-" + UUID.randomUUID();
+        byte[] missingTimestamp = """
+                { "event_id": "%s", "currency": "USD", "amount": "12.3400", "extra": true }
+                """.formatted(key).getBytes(StandardCharsets.UTF_8);
+        try (Admin admin = Admin.create(Map.of(AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG,
+                kafka.getBootstrapServers()))) {
+            ensureDeadLetterTopic(admin);
+            TopicPartition deadLetterPartition = new TopicPartition(DEAD_LETTER_TOPIC, 0);
+            long deadLetterEnd = endOffset(admin, deadLetterPartition);
+            RecordMetadata incomplete = publishRawPayload(key, missingTimestamp);
+            assertDeadLetter(key, incomplete, missingTimestamp, "Event timestamp is required");
+            byte[] empty = new byte[0];
+            RecordMetadata emptyRecord = publishRawPayload(key, empty);
+            assertDeadLetter(key, emptyRecord, empty, "Cannot decode transaction event JSON");
+            byte[] jsonNull = "null".getBytes(StandardCharsets.UTF_8);
+            RecordMetadata nullJsonRecord = publishRawPayload(key, jsonNull);
+            assertDeadLetter(key, nullJsonRecord, jsonNull, "Transaction event is required");
+            RecordMetadata tombstone = publishRawPayload(key, null);
+            assertDeadLetter(key, tombstone, null, "Transaction event payload is required");
+            awaitCommitted(admin, tombstone);
+            assertThat(JSON.readTree(readAggregate()).path("totals")).isEmpty();
+            assertThat(endOffset(admin, deadLetterPartition)).isEqualTo(deadLetterEnd + 4);
+
+            RecordMetadata valid = publishRawPayload(key,
+                    producerPayload(key, Instant.now().minusSeconds(5).atOffset(ZoneOffset.UTC), "12.3400"));
+            awaitCommitted(admin, valid);
+            assertEqualsTotal("USD", "12.34");
+            assertThat(endOffset(admin, deadLetterPartition)).isEqualTo(deadLetterEnd + 4);
+        }
+    }
+
+    private static void awaitCommitted(Admin admin, RecordMetadata source) {
+        TopicPartition partition = new TopicPartition(source.topic(), source.partition());
+        await().atMost(Duration.ofSeconds(15)).untilAsserted(() ->
+                assertThat(committedOffset(admin, partition)).isEqualTo(source.offset() + 1));
     }
 
     @Test
@@ -498,7 +549,25 @@ class TransactionAggregationFlowIntegrationTest {
         }
     }
 
-    private ConsumerRecord<String, byte[]> readDeadLetterRecord(Predicate<byte[]> matches) {
+    private void assertDeadLetter(String key, RecordMetadata source, byte[] payload, String reason) {
+        ConsumerRecord<String, byte[]> record = readDeadLetterRecord(key, source);
+        if (payload == null) {
+            assertThat(record.value()).isNull();
+        } else {
+            assertThat(record.value()).containsExactly(payload);
+        }
+        assertThat(record.key()).isEqualTo(key);
+        assertThat(new String(record.headers().lastHeader(KafkaHeaders.DLT_ORIGINAL_TOPIC).value(),
+                StandardCharsets.UTF_8)).isEqualTo(source.topic());
+        assertThat(ByteBuffer.wrap(record.headers().lastHeader(KafkaHeaders.DLT_ORIGINAL_PARTITION).value())
+                .getInt()).isEqualTo(source.partition());
+        assertThat(ByteBuffer.wrap(record.headers().lastHeader(KafkaHeaders.DLT_ORIGINAL_OFFSET).value())
+                .getLong()).isEqualTo(source.offset());
+        assertThat(new String(record.headers().lastHeader(KafkaHeaders.DLT_EXCEPTION_MESSAGE).value(),
+                StandardCharsets.UTF_8)).contains(reason);
+    }
+
+    private ConsumerRecord<String, byte[]> readDeadLetterRecord(String key, RecordMetadata source) {
         Properties consumerProperties = new Properties();
         consumerProperties.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, kafka.getBootstrapServers());
         consumerProperties.put(ConsumerConfig.GROUP_ID_CONFIG, "dlt-check-" + UUID.randomUUID());
@@ -510,7 +579,11 @@ class TransactionAggregationFlowIntegrationTest {
             Instant deadline = Instant.now().plusSeconds(15);
             while (Instant.now().isBefore(deadline)) {
                 for (ConsumerRecord<String, byte[]> record : consumer.poll(Duration.ofMillis(250))) {
-                    if (record.value() != null && matches.test(record.value())) {
+                    if (key.equals(record.key())
+                            && ByteBuffer.wrap(record.headers().lastHeader(KafkaHeaders.DLT_ORIGINAL_OFFSET).value())
+                                    .getLong() == source.offset()
+                            && ByteBuffer.wrap(record.headers().lastHeader(KafkaHeaders.DLT_ORIGINAL_PARTITION).value())
+                                    .getInt() == source.partition()) {
                         return record;
                     }
                 }
