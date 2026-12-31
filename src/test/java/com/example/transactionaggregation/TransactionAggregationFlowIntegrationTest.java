@@ -2,6 +2,9 @@ package com.example.transactionaggregation;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 
 import java.math.BigDecimal;
 import java.net.URI;
@@ -9,38 +12,47 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
+import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.time.temporal.ChronoUnit;
 import java.util.Arrays;
 import java.util.Properties;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Predicate;
 
-import com.example.transactionaggregation.ingestion.CompletedTransactionEvent;
+import com.example.transactionaggregation.persistence.JdbcTransactionEventRepository;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
-import org.apache.kafka.clients.producer.KafkaProducer;
-import org.apache.kafka.clients.producer.ProducerConfig;
-import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.common.serialization.ByteArrayDeserializer;
-import org.apache.kafka.common.serialization.ByteArraySerializer;
 import org.apache.kafka.common.serialization.StringDeserializer;
-import org.apache.kafka.common.serialization.StringSerializer;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.MethodOrderer;
+import org.junit.jupiter.api.Order;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestMethodOrder;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Primary;
+import org.springframework.data.redis.core.RedisCallback;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.HttpStatus;
-import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.support.KafkaHeaders;
+import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
+import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.kafka.KafkaContainer;
@@ -50,6 +62,8 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
 @Testcontainers(disabledWithoutDocker = true)
+@TestMethodOrder(MethodOrderer.OrderAnnotation.class)
+@DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
         "app.kafka.listener.enabled=true",
         "app.kafka.completed-topic=completed-transactions"
@@ -67,6 +81,11 @@ class TransactionAggregationFlowIntegrationTest {
     static final KafkaContainer kafka = new KafkaContainer(
             DockerImageName.parse("apache/kafka-native:3.8.0"));
 
+    @Container
+    static final GenericContainer<?> redis = new GenericContainer<>("redis:8-alpine")
+            .withExposedPorts(6379)
+            .withCommand("redis-server", "--maxmemory-policy", "noeviction");
+
     @DynamicPropertySource
     static void configureInfrastructure(DynamicPropertyRegistry registry) {
         registry.add("spring.datasource.url", postgres::getJdbcUrl);
@@ -74,10 +93,18 @@ class TransactionAggregationFlowIntegrationTest {
         registry.add("spring.datasource.password", postgres::getPassword);
         registry.add("spring.kafka.bootstrap-servers", kafka::getBootstrapServers);
         registry.add("spring.kafka.consumer.group-id", () -> GROUP_ID);
+        registry.add("spring.data.redis.host", redis::getHost);
+        registry.add("spring.data.redis.port", () -> redis.getMappedPort(6379));
     }
 
+    @MockitoSpyBean
+    private JdbcTransactionEventRepository jdbcRepository;
+
     @Autowired
-    private JdbcTemplate jdbcTemplate;
+    private TestClock clock;
+
+    @Autowired
+    private StringRedisTemplate redisTemplate;
 
     @Autowired
     private KafkaTemplate<String, Object> deadLetterKafkaTemplate;
@@ -86,34 +113,43 @@ class TransactionAggregationFlowIntegrationTest {
     private int port;
 
     @BeforeEach
-    void clearLedger() {
-        jdbcTemplate.update("DELETE FROM transaction_event");
+    void clearAggregate() {
+        clock.fixedTime = null;
+        redisTemplate.execute((RedisCallback<Void>) connection -> {
+            connection.serverCommands().flushDb();
+            return null;
+        });
+    }
+
+    @AfterEach
+    void activePathsNeverTouchTheJdbcLedger() {
+        verify(jdbcRepository, never()).insertIfAbsent(any(), any());
+        verify(jdbcRepository, never()).aggregateSince(any(), any());
     }
 
     @Test
-    void publishedTransactionIsAggregatedAndConflictingRedeliveryGoesToDeadLetterTopic() throws Exception {
-        String eventId = "integration-" + UUID.randomUUID();
-        Instant eventTimestamp = Instant.now().minusSeconds(5);
-        CompletedTransactionEvent original = event(eventId, eventTimestamp, "12.34");
+    void duplicateIsANoOpAndConflictGoesToDeadLetterWhileValidEventsContinue() throws Exception {
+        String eventId = "redelivery-" + UUID.randomUUID();
+        OffsetDateTime eventTimestamp = Instant.now().minusSeconds(5).atOffset(ZoneOffset.UTC);
+        publishRawPayload(eventId, producerPayload(eventId, eventTimestamp, "12.34"));
+        await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> assertEqualsTotal("USD", "12.34"));
+        JsonNode original = JSON.readTree(readAggregate());
 
-        deadLetterKafkaTemplate.send(COMPLETED_TOPIC, original).get(10, TimeUnit.SECONDS);
-        await().atMost(Duration.ofSeconds(15)).untilAsserted(() ->
-                assertEqualsTotal("USD", "12.34"));
+        publishRawPayload(eventId, producerPayload(eventId,
+                eventTimestamp.withOffsetSameInstant(ZoneOffset.ofHours(5)), "12.3400"));
+        publishRawPayload(eventId, producerPayload(eventId, eventTimestamp, "99.00"));
 
-        deadLetterKafkaTemplate.send(COMPLETED_TOPIC, event(eventId, eventTimestamp, "12.3400"))
-                .get(10, TimeUnit.SECONDS);
-        deadLetterKafkaTemplate.send(COMPLETED_TOPIC, event(eventId, eventTimestamp, "99.00"))
-                .get(10, TimeUnit.SECONDS);
+        var deadLetter = readDeadLetterRecord(value -> new String(value, StandardCharsets.UTF_8).contains(eventId));
+        assertThat(new String(deadLetter.value(), StandardCharsets.UTF_8)).contains(eventId, "99.00");
+        assertThat(new String(deadLetter.headers().lastHeader(KafkaHeaders.DLT_EXCEPTION_MESSAGE).value(),
+                StandardCharsets.UTF_8)).contains(eventId);
+        JsonNode afterRedelivery = JSON.readTree(readAggregate());
+        assertThat(afterRedelivery.path("last_updated_utc")).isEqualTo(original.path("last_updated_utc"));
+        assertThat(afterRedelivery.path("totals")).isEqualTo(original.path("totals"));
 
-        byte[] deadLetterValue = readDeadLetterRecord(value ->
-                new String(value, StandardCharsets.UTF_8).contains(eventId)).value();
-        assertThat(new String(deadLetterValue, StandardCharsets.UTF_8))
-                .contains(eventId)
-                .contains("99.00");
-        await().atMost(Duration.ofSeconds(10)).untilAsserted(() ->
-                assertEqualsTotal("USD", "12.34"));
-        assertThat(jdbcTemplate.queryForObject(
-                "SELECT COUNT(*) FROM transaction_event WHERE event_id = ?", Integer.class, eventId)).isEqualTo(1);
+        String followUpId = eventId + "-follow-up";
+        publishRawPayload(eventId, producerPayload(followUpId, eventTimestamp, "0.66"));
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertEqualsTotal("USD", "13"));
     }
 
     @Test
@@ -132,16 +168,14 @@ class TransactionAggregationFlowIntegrationTest {
         assertThat(new String(reason.value(), StandardCharsets.UTF_8))
                 .contains("Transaction amount exceeds the currency minor-unit precision");
 
-        assertThat(jdbcTemplate.queryForObject("SELECT COUNT(*) FROM transaction_event", Integer.class)).isZero();
-        JsonNode totals = JSON.readTree(readAggregate()).path("totals");
-        assertThat(totals.isObject()).isTrue();
-        assertThat(totals.isEmpty()).isTrue();
+        JsonNode empty = JSON.readTree(readAggregate());
+        assertThat(empty.path("totals").isObject()).isTrue();
+        assertThat(empty.path("totals").isEmpty()).isTrue();
+        assertThat(empty.path("last_updated_utc").isNull()).isTrue();
 
         String validEventId = "integration-" + UUID.randomUUID();
         publishRawPayload(validEventId, producerPayload(validEventId, eventTimestamp, "12.3400"));
         await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> assertEqualsTotal("USD", "12.34"));
-        assertThat(jdbcTemplate.queryForObject(
-                "SELECT event_id FROM transaction_event", String.class)).isEqualTo(validEventId);
     }
 
     @Test
@@ -153,40 +187,110 @@ class TransactionAggregationFlowIntegrationTest {
                 .containsExactly(malformedPayload);
     }
 
+    @Test
+    void reportsNominalUtcBoundsAndAppliesMinuteApproximationWithAnExactUpperCutoff() throws Exception {
+        // Give the phases room to complete before Redis observes the next real UTC minute.
+        await().atMost(Duration.ofSeconds(40)).until(() -> Instant.now().getEpochSecond() % 60 < 30);
+        Instant minute = Instant.now().truncatedTo(ChronoUnit.MINUTES);
+        Instant windowEnd = minute.plusSeconds(20).plusNanos(123456789);
+        Instant windowStart = windowEnd.minus(Duration.ofHours(24));
+        Instant firstIngestion = windowEnd.minusSeconds(2);
+        clock.fixedTime = firstIngestion;
+
+        publishTransaction("expired", windowStart.minusSeconds(3), "USD", "100");
+        publishTransaction("future", windowEnd.plusSeconds(30), "USD", "100");
+        publishTransaction("at-ingestion-time", firstIngestion, "USD", "100");
+        publishTransaction("lower-minute-slack", windowStart.minusNanos(1), "JPY", "2.000");
+        publishTransaction("late-eur", windowStart, "EUR", "75.10");
+        await().atMost(Duration.ofSeconds(10)).until(() -> markerExists("late-eur"));
+
+        assertThat(markerExists("expired")).isFalse();
+        assertThat(markerExists("future")).isFalse();
+        assertThat(markerExists("at-ingestion-time")).isFalse();
+
+        Instant latestIncluded = windowEnd;
+        clock.fixedTime = latestIncluded;
+        publishTransaction("below-upper-bound", windowEnd.minusNanos(1), "KWD", "12.3450");
+        await().atMost(Duration.ofSeconds(10)).until(() -> markerExists("below-upper-bound"));
+
+        // Publish these with a later ingestion clock, then read using the original cutoff.
+        clock.fixedTime = windowEnd.plusSeconds(2);
+        publishTransaction("at-upper-bound", windowEnd, "KWD", "100");
+        publishTransaction("above-upper-bound", windowEnd.plusNanos(1), "KWD", "100");
+        await().atMost(Duration.ofSeconds(10)).until(() -> markerExists("above-upper-bound"));
+        assertThat(markerExists("at-upper-bound")).isTrue();
+
+        clock.fixedTime = windowEnd;
+        JsonNode aggregate = JSON.readTree(readAggregate());
+        assertThat(aggregate.path("window_start_utc").asString()).isEqualTo(windowStart.toString());
+        assertThat(aggregate.path("window_end_utc").asString()).isEqualTo(windowEnd.toString());
+        assertThat(aggregate.path("calculated_at_utc").asString()).isEqualTo(windowEnd.toString());
+        assertThat(aggregate.path("last_updated_utc").asString()).isEqualTo(latestIncluded.toString());
+        assertThat(aggregate.path("totals")).isEqualTo(JSON.readTree("""
+                {"EUR":"75.1","JPY":"2","KWD":"12.345"}
+                """));
+    }
+
+    @Test
+    @Order(Integer.MAX_VALUE)
+    void returnsServiceUnavailableWhenRedisCannotBeReached() throws Exception {
+        redis.stop();
+
+        HttpResponse<String> response = requestAggregate();
+        assertThat(response.statusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE.value());
+        JsonNode body = JSON.readTree(response.body());
+        assertThat(body.path("code").asString()).isEqualTo("redis_unavailable");
+        assertThat(body.path("message").asString()).isEqualTo("Aggregate data is temporarily unavailable");
+        assertThat(Instant.parse(body.path("timestamp").asString())).isNotNull();
+    }
+
+    private boolean markerExists(String eventId) {
+        return redisTemplate.hasKey("transaction:aggregate:v1:event:" + eventId);
+    }
+
+    private void publishTransaction(String eventId, Instant timestamp, String currency, String amount) throws Exception {
+        publishRawPayload("window-test",
+                producerPayload(eventId, timestamp.atOffset(ZoneOffset.UTC), currency, amount));
+    }
+
     private static byte[] producerPayload(String eventId, OffsetDateTime timestamp, String amount) {
+        return producerPayload(eventId, timestamp, "USD", amount);
+    }
+
+    private static byte[] producerPayload(String eventId, OffsetDateTime timestamp, String currency, String amount) {
         return """
                 {
                   "event_id": "%s",
                   "event_timestamp": "%s",
-                  "currency": "USD",
+                  "currency": "%s",
                   "amount": "%s"
                 }
-                """.formatted(eventId, timestamp, amount).getBytes(StandardCharsets.UTF_8);
+                """.formatted(eventId, timestamp, currency, amount).getBytes(StandardCharsets.UTF_8);
     }
 
     private void publishRawPayload(String key, byte[] payload) throws Exception {
-        Properties producerProperties = new Properties();
-        producerProperties.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, kafka.getBootstrapServers());
-        producerProperties.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class.getName());
-        producerProperties.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, ByteArraySerializer.class.getName());
-        try (KafkaProducer<String, byte[]> producer = new KafkaProducer<>(producerProperties)) {
-            producer.send(new ProducerRecord<>(COMPLETED_TOPIC, key, payload))
-                    .get(10, TimeUnit.SECONDS);
-        }
+        deadLetterKafkaTemplate.send(COMPLETED_TOPIC, key, payload).get(10, TimeUnit.SECONDS);
     }
 
     private void assertEqualsTotal(String currency, String expected) throws Exception {
-        assertThat(readAggregate()).contains("\"" + currency + "\":\"" + expected + "\"");
+        assertThat(JSON.readTree(readAggregate()).path("totals").path(currency).asString()).isEqualTo(expected);
     }
 
     private String readAggregate() throws Exception {
-        HttpResponse<String> response = HttpClient.newHttpClient().send(
-                HttpRequest.newBuilder(URI.create("http://localhost:" + port + "/v1/transactions/aggregate"))
-                        .GET()
-                        .build(),
-                HttpResponse.BodyHandlers.ofString());
+        HttpResponse<String> response = requestAggregate();
         assertThat(response.statusCode()).isEqualTo(HttpStatus.OK.value());
         return response.body();
+    }
+
+    private HttpResponse<String> requestAggregate() throws Exception {
+        try (HttpClient client = HttpClient.newHttpClient()) {
+            return client.send(
+                    HttpRequest.newBuilder(URI.create("http://localhost:" + port + "/v1/transactions/aggregate"))
+                            .timeout(Duration.ofSeconds(8))
+                            .GET()
+                            .build(),
+                    HttpResponse.BodyHandlers.ofString());
+        }
     }
 
     private ConsumerRecord<String, byte[]> readDeadLetterRecord(Predicate<byte[]> matches) {
@@ -210,11 +314,33 @@ class TransactionAggregationFlowIntegrationTest {
         throw new AssertionError("No dead-letter record was received within 15 seconds");
     }
 
-    private static CompletedTransactionEvent event(String eventId, Instant timestamp, String amount) {
-        return new CompletedTransactionEvent(
-                eventId,
-                timestamp.atOffset(ZoneOffset.UTC),
-                "USD",
-                new BigDecimal(amount));
+    @TestConfiguration
+    static class ClockTestConfiguration {
+        @Bean
+        @Primary
+        TestClock testClock() {
+            return new TestClock();
+        }
+    }
+
+    static final class TestClock extends Clock {
+        private volatile Instant fixedTime;
+
+        @Override
+        public ZoneId getZone() {
+            return ZoneOffset.UTC;
+        }
+
+        @Override
+        public Clock withZone(ZoneId zone) {
+            Instant time = fixedTime;
+            return time == null ? Clock.system(zone) : Clock.fixed(time, zone);
+        }
+
+        @Override
+        public Instant instant() {
+            Instant time = fixedTime;
+            return time == null ? Instant.now() : time;
+        }
     }
 }

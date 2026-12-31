@@ -15,13 +15,16 @@ import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
 import java.util.function.LongSupplier;
 
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.dao.DataAccessException;
 import org.springframework.data.redis.core.RedisCallback;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.RedisScript;
+import org.springframework.stereotype.Component;
 
-/** Standalone read seam for the rolling aggregate. See README.md for the storage contract. */
+/** Redis reader for the rolling aggregate. See README.md for the storage contract. */
+@Component
 public final class RedisAggregateReader {
     private static final int MAX_ATTEMPTS = 3;
     private static final RedisScript<List> READ_PREFIXES =
@@ -31,6 +34,7 @@ public final class RedisAggregateReader {
     private final Clock clock;
     private final LongSupplier redisEpochMinute;
 
+    @Autowired
     public RedisAggregateReader(StringRedisTemplate redis, Clock clock) {
         this(redis, clock, () -> RedisMinuteBucket.epochMinute(redis.execute(
                 (RedisCallback<Long>) connection -> connection.serverCommands().time(TimeUnit.SECONDS))));

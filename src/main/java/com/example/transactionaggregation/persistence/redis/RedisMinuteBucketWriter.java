@@ -1,6 +1,7 @@
 package com.example.transactionaggregation.persistence.redis;
 
 import java.math.BigInteger;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.List;
@@ -9,9 +10,12 @@ import java.util.Objects;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
+import org.springframework.stereotype.Component;
 
-/** Standalone writer for validated transactions. See README.md for the Redis storage contract. */
+/** Redis writer for validated transactions. See README.md for the Redis storage contract. */
+@Component
 public final class RedisMinuteBucketWriter {
+    private static final Duration MARKER_RETENTION = Duration.ofHours(48);
     private static final DefaultRedisScript<Long> APPEND = new DefaultRedisScript<>();
 
     static {
@@ -26,20 +30,37 @@ public final class RedisMinuteBucketWriter {
     }
 
     /**
-     * Applies one delivery and returns whether it was included. The event ID is reserved for
-     * the retry-safe write contract. Callers must supply a positive amount in minor units.
+     * Applies an eligible event once while its event marker is retained.
+     * Callers must supply validated fields and a positive amount in minor units.
      */
-    public boolean append(String eventId, Instant eventTimestamp, String currencyCode,
-                          BigInteger minorUnits, Instant ingestedAt) {
+    public AppendResult append(String eventId, Instant eventTimestamp, String currencyCode,
+                               BigInteger minorUnits, Instant ingestedAt) {
         if (eventTimestamp.isBefore(ingestedAt.minus(RedisMinuteBucket.WINDOW)) || !eventTimestamp.isBefore(ingestedAt)) {
-            return false;
+            return AppendResult.SKIPPED;
         }
 
         Instant minute = eventTimestamp.truncatedTo(ChronoUnit.MINUTES);
-        long expiresAt = minute.plus(1, ChronoUnit.MINUTES).plus(RedisMinuteBucket.WINDOW).toEpochMilli();
-        Long applied = redis.execute(APPEND, List.of(RedisMinuteBucket.summaryKey(minute), RedisMinuteBucket.prefixKey(minute)),
-                currencyCode, minorUnits.toString(), RedisMinuteBucket.encodeTimestamp(ingestedAt),
-                RedisMinuteBucket.offset(minute, eventTimestamp), Long.toString(expiresAt));
-        return Objects.requireNonNull(applied, "Redis did not return a write result for event " + eventId) == 1L;
+        long bucketExpiresAt = minute.plus(1, ChronoUnit.MINUTES).plus(RedisMinuteBucket.WINDOW).toEpochMilli();
+        // Round up to Redis's millisecond precision so the marker lasts at least 48 hours.
+        long markerExpiresAt = eventTimestamp.plus(MARKER_RETENTION).plusNanos(999_999).toEpochMilli();
+        String amount = minorUnits.toString();
+        String fingerprint = RedisMinuteBucket.encodeTimestamp(eventTimestamp) + "|" + currencyCode + "|" + amount;
+        Long result = redis.execute(APPEND,
+                List.of(RedisMinuteBucket.summaryKey(minute), RedisMinuteBucket.prefixKey(minute),
+                        "transaction:aggregate:v1:event:" + eventId),
+                currencyCode, amount, RedisMinuteBucket.encodeTimestamp(ingestedAt),
+                RedisMinuteBucket.offset(minute, eventTimestamp), Long.toString(bucketExpiresAt),
+                Long.toString(markerExpiresAt), fingerprint);
+        return switch (Math.toIntExact(Objects.requireNonNull(result, "Redis did not return a write result"))) {
+            case 0 -> AppendResult.SKIPPED;
+            case 1 -> AppendResult.INSERTED;
+            case 2 -> AppendResult.DUPLICATE;
+            case 3 -> AppendResult.CONFLICT;
+            default -> throw new IllegalStateException("Unexpected Redis write result: " + result);
+        };
+    }
+
+    public enum AppendResult {
+        INSERTED, DUPLICATE, CONFLICT, SKIPPED
     }
 }

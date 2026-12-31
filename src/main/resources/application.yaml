@@ -5,6 +5,10 @@ spring:
     url: ${DATABASE_URL:jdbc:postgresql://localhost:5432/transaction_aggregation}
     username: ${DATABASE_USERNAME:transaction_aggregation}
     password: ${DATABASE_PASSWORD:transaction_aggregation}
+  data:
+    redis:
+      connect-timeout: 2s
+      timeout: 2s
   kafka:
     bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
     consumer:
