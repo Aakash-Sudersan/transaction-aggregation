@@ -36,3 +36,5 @@ For example, `123.000` JPY, `123.4500` USD, and `123.456` KWD are accepted. `123
 ```
 
 The exact dead-letter envelope and retention policy remain implementation details to settle later. The JSON Schema defines the event shape. The application validates positivity, currency-code validity, and currency-specific precision.
+
+See [completed transaction retention and replay input](kafka-replay-input.md) for topic provisioning and recovery cursor behavior.
