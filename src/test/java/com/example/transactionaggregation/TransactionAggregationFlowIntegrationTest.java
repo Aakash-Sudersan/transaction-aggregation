@@ -2,6 +2,11 @@ package com.example.transactionaggregation;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 
 import java.math.BigDecimal;
 import java.net.URI;
@@ -18,12 +23,20 @@ import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Predicate;
 
+import com.example.transactionaggregation.persistence.redis.RedisMinuteBucketWriter;
+import com.example.transactionaggregation.persistence.redis.RedisMinuteBucketWriter.AppendResult;
+import com.example.transactionaggregation.persistence.redis.RedisWriteFailedException;
 import org.apache.kafka.clients.admin.Admin;
 import org.apache.kafka.clients.admin.AdminClientConfig;
 import org.apache.kafka.clients.admin.NewTopic;
@@ -41,6 +54,7 @@ import org.junit.jupiter.api.Order;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestMethodOrder;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.config.BeanPostProcessor;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.boot.test.web.server.LocalServerPort;
@@ -49,11 +63,13 @@ import org.springframework.context.annotation.Primary;
 import org.springframework.data.redis.core.RedisCallback;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.HttpStatus;
+import org.springframework.kafka.config.ConcurrentKafkaListenerContainerFactory;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.support.KafkaHeaders;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -74,6 +90,8 @@ class TransactionAggregationFlowIntegrationTest {
     private static final String DEAD_LETTER_TOPIC = COMPLETED_TOPIC + ".DLT";
     private static final String GROUP_ID = "transaction-aggregation-it-" + UUID.randomUUID();
     private static final JsonMapper JSON = new JsonMapper();
+    private static final String AMBIGUOUS_KEY_PREFIX = "ambiguous-write-";
+    private static final ConcurrentLinkedQueue<ConsumerRecord<?, ?>> ambiguousDeliveries = new ConcurrentLinkedQueue<>();
 
     @Container
     static final KafkaContainer kafka = new KafkaContainer(
@@ -101,6 +119,9 @@ class TransactionAggregationFlowIntegrationTest {
     @Autowired
     private KafkaTemplate<String, Object> deadLetterKafkaTemplate;
 
+    @MockitoSpyBean
+    private RedisMinuteBucketWriter writer;
+
     @LocalServerPort
     private int port;
 
@@ -121,8 +142,7 @@ class TransactionAggregationFlowIntegrationTest {
         OffsetDateTime eventTimestamp = Instant.now().minusSeconds(5).atOffset(ZoneOffset.UTC);
         try (Admin admin = Admin.create(Map.of(AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG,
                 kafka.getBootstrapServers()))) {
-            admin.createTopics(List.of(new NewTopic(DEAD_LETTER_TOPIC, 1, (short) 1)))
-                    .all().get(10, TimeUnit.SECONDS);
+            ensureDeadLetterTopic(admin);
             TopicPartition deadLetterPartition = new TopicPartition(DEAD_LETTER_TOPIC, 0);
             long deadLetterEnd = endOffset(admin, deadLetterPartition);
             RecordMetadata baseline = publishRawPayload(key, producerPayload(key, eventTimestamp, "12.34"));
@@ -171,6 +191,120 @@ class TransactionAggregationFlowIntegrationTest {
                 assertEqualsTotal("USD", "14.01");
                 assertThat(endOffset(admin, deadLetterPartition)).isEqualTo(deadLetterEnd);
             });
+        }
+    }
+
+    @Test
+    @Order(2)
+    void retriesTheSameKafkaRecordAfterRedisAcceptedTheFirstAttempt() throws Exception {
+        String key = AMBIGUOUS_KEY_PREFIX + UUID.randomUUID();
+        String eventId = key + "-uncertain";
+        Instant eventTime = Instant.now().truncatedTo(ChronoUnit.MINUTES).minusSeconds(10);
+        OffsetDateTime eventTimestamp = eventTime.atOffset(ZoneOffset.UTC);
+        String markerKey = "transaction:aggregate:v1:event:" + eventId;
+        String bucketKey = "transaction:aggregate:v1:minute:" + Math.floorDiv(eventTime.getEpochSecond(), 60);
+        CountDownLatch releaseFailure = new CountDownLatch(1);
+        CountDownLatch releaseRetry = new CountDownLatch(1);
+        CompletableFuture<ObservedAppend> firstAttempt = new CompletableFuture<>();
+        CompletableFuture<ObservedAppend> retryAttempt = new CompletableFuture<>();
+        AtomicInteger attempts = new AtomicInteger();
+
+        try (Admin admin = Admin.create(Map.of(AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG,
+                kafka.getBootstrapServers()))) {
+            ensureDeadLetterTopic(admin);
+            TopicPartition deadLetterPartition = new TopicPartition(DEAD_LETTER_TOPIC, 0);
+            long deadLetterEnd = endOffset(admin, deadLetterPartition);
+            RecordMetadata baseline = publishRawPayload(key, producerPayload(key, eventTimestamp, "12.34"));
+            TopicPartition sourcePartition = new TopicPartition(baseline.topic(), baseline.partition());
+            long baselineOffset = baseline.offset() + 1;
+            await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> {
+                assertThat(committedOffset(admin, sourcePartition)).isEqualTo(baselineOffset);
+                assertEqualsTotal("USD", "12.34");
+            });
+            ambiguousDeliveries.clear();
+
+            doAnswer(invocation -> {
+                AppendResult result = (AppendResult) invocation.callRealMethod();
+                Instant ingestionTime = invocation.getArgument(4);
+                if (attempts.incrementAndGet() == 1) {
+                    firstAttempt.complete(new ObservedAppend(result, ingestionTime));
+                    assertThat(releaseFailure.await(30, TimeUnit.SECONDS)).isTrue();
+                    throw new RedisWriteFailedException("Test lost the Redis write acknowledgement");
+                }
+                retryAttempt.complete(new ObservedAppend(result, ingestionTime));
+                assertThat(releaseRetry.await(30, TimeUnit.SECONDS)).isTrue();
+                return result;
+            }).when(writer).append(eq(eventId), any(), any(), any(), any());
+
+            // Publish exactly once. The container must redeliver this broker record itself.
+            RecordMetadata uncertain = publishRawPayload(key, producerPayload(eventId, eventTimestamp, "0.66"));
+            try {
+                assertThat(uncertain.partition()).isEqualTo(baseline.partition());
+                assertThat(uncertain.offset()).isEqualTo(baselineOffset);
+                ObservedAppend first = firstAttempt.get(15, TimeUnit.SECONDS);
+                assertThat(first.result()).isEqualTo(AppendResult.INSERTED);
+                Instant firstIngestion = first.ingestedAt();
+                assertThat(committedOffset(admin, sourcePartition)).isEqualTo(baselineOffset);
+                assertThat(endOffset(admin, deadLetterPartition)).isEqualTo(deadLetterEnd);
+                String marker = redisTemplate.opsForValue().get(markerKey);
+                assertThat(marker).isNotNull().endsWith("|USD|66");
+                String storedBucket = String.format(Locale.ROOT, "1300|%017d%09d",
+                        firstIngestion.getEpochSecond() - Instant.MIN.getEpochSecond(), firstIngestion.getNano());
+                assertThat(redisTemplate.opsForHash().get(bucketKey, "USD")).isEqualTo(storedBucket);
+                JsonNode accepted = JSON.readTree(readAggregate());
+                assertThat(accepted.path("totals").path("USD").asString()).isEqualTo("13");
+                assertThat(accepted.path("last_updated_utc").asString()).isEqualTo(firstIngestion.toString());
+
+                releaseFailure.countDown();
+                ObservedAppend retry = retryAttempt.get(15, TimeUnit.SECONDS);
+                assertThat(retry.result()).isEqualTo(AppendResult.DUPLICATE);
+                assertThat(retry.ingestedAt()).isAfter(firstIngestion);
+                assertThat(ambiguousDeliveries).hasSize(2).allSatisfy(record -> {
+                    assertThat(record.topic()).isEqualTo(uncertain.topic());
+                    assertThat(record.partition()).isEqualTo(uncertain.partition());
+                    assertThat(record.offset()).isEqualTo(uncertain.offset());
+                });
+                assertThat(endOffset(admin, sourcePartition)).isEqualTo(uncertain.offset() + 1);
+                assertThat(committedOffset(admin, sourcePartition)).isEqualTo(baselineOffset);
+                assertThat(redisTemplate.opsForValue().get(markerKey)).isEqualTo(marker);
+                assertThat(redisTemplate.opsForHash().get(bucketKey, "USD")).isEqualTo(storedBucket);
+                assertThat(endOffset(admin, deadLetterPartition)).isEqualTo(deadLetterEnd);
+
+                releaseRetry.countDown();
+                await().atMost(Duration.ofSeconds(15)).untilAsserted(() ->
+                        assertThat(committedOffset(admin, sourcePartition)).isEqualTo(uncertain.offset() + 1));
+                verify(writer, times(2)).append(eq(eventId), any(), any(), any(), any());
+                JsonNode afterRetry = JSON.readTree(readAggregate());
+                assertThat(afterRetry.path("totals")).isEqualTo(accepted.path("totals"));
+                assertThat(afterRetry.path("last_updated_utc")).isEqualTo(accepted.path("last_updated_utc"));
+
+                RecordMetadata next = publishRawPayload(key, producerPayload(key + "-follow-up", eventTimestamp, "1.01"));
+                await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> {
+                    assertThat(committedOffset(admin, sourcePartition)).isEqualTo(next.offset() + 1);
+                    assertEqualsTotal("USD", "14.01");
+                    assertThat(endOffset(admin, deadLetterPartition)).isEqualTo(deadLetterEnd);
+                });
+            } finally {
+                releaseFailure.countDown();
+                releaseRetry.countDown();
+                // Drain the published record before another test clears Redis or resets the spy.
+                await().atMost(Duration.ofSeconds(15)).untilAsserted(() ->
+                        assertThat(committedOffset(admin, sourcePartition)).isGreaterThanOrEqualTo(uncertain.offset() + 1));
+            }
+        } finally {
+            releaseFailure.countDown();
+            releaseRetry.countDown();
+            ambiguousDeliveries.clear();
+            // Spring resets the writer spy after the test, including when an assertion fails.
+        }
+    }
+
+    private record ObservedAppend(AppendResult result, Instant ingestedAt) {}
+
+    private static void ensureDeadLetterTopic(Admin admin) throws Exception {
+        if (!admin.listTopics().names().get(10, TimeUnit.SECONDS).contains(DEAD_LETTER_TOPIC)) {
+            admin.createTopics(List.of(new NewTopic(DEAD_LETTER_TOPIC, 1, (short) 1)))
+                    .all().get(10, TimeUnit.SECONDS);
         }
     }
 
@@ -386,7 +520,25 @@ class TransactionAggregationFlowIntegrationTest {
     }
 
     @TestConfiguration
-    static class ClockTestConfiguration {
+    static class IntegrationTestConfiguration {
+        @Bean
+        static BeanPostProcessor trackAmbiguousRecordDeliveries() {
+            return new BeanPostProcessor() {
+                @Override
+                public Object postProcessAfterInitialization(Object bean, String beanName) {
+                    if (bean instanceof ConcurrentKafkaListenerContainerFactory<?, ?> factory) {
+                        factory.setRecordInterceptor((record, consumer) -> {
+                            if (record.key() instanceof String key && key.startsWith(AMBIGUOUS_KEY_PREFIX)) {
+                                ambiguousDeliveries.add(record);
+                            }
+                            return record;
+                        });
+                    }
+                    return bean;
+                }
+            };
+        }
+
         @Bean
         @Primary
         TestClock testClock() {

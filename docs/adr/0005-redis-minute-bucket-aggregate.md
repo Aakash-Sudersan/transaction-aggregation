@@ -17,11 +17,12 @@ The scaling plan calls for higher event volume and GET traffic. Persisting each 
 - Read relevant buckets on demand. Include the full minute containing the nominal window start, which can include stored events less than one minute earlier. Use time-offset prefixes to apply the exclusive request-time boundary exactly.
 - Keep the public aggregate endpoint and its nominal UTC window, calculation time, latest included ingestion time, and currency totals. An empty aggregate returns an empty map and a null `last_updated_utc`. Redis read failures and exhausted rollover retries return `503 Service Unavailable` with code `redis_unavailable`.
 
+The Kafka/Redis/HTTP integration tests cover a rejected Redis write and redelivery of the same Kafka record after Redis accepts its first write but before the source offset commits. The latter verifies that the retained marker makes the retry a no-op, preserves totals and `last_updated_utc`, and allows the source offset to commit.
+
 See the [HTTP contract](../contracts/current-aggregate-api.md), [Kafka event contract](../contracts/kafka-completed-transaction-event.md), and [Redis storage notes](../../src/main/java/com/example/transactionaggregation/persistence/redis/README.md) for implementation details.
 
 ## Deferred Work
 
-- Issue 02 also covers integration testing of redelivery after Redis accepts an update but before Kafka commits the source offset.
 - Issue 03 covers original payload bytes for records rejected after deserialization and source-offset handling when dead-letter publication fails. Today deserialization failures retain the original bytes and later validation or conflict failures carry a reserialized event.
 - Issue 04 covers Kafka retention and rebuilding Redis from retained events. Issue 05 covers readiness and pipeline freshness gates. An available but empty Redis store currently returns an empty successful response, including after data loss.
 - Issues 06 and 07 cover independent API and consumer scaling and end-to-end measurement of throughput, latency, freshness, and recovery. The [scaling targets](../../CONTEXT.md#scaling-targets) are provisional.
