@@ -5,7 +5,6 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.List;
-import java.util.Objects;
 
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -45,18 +44,26 @@ public final class RedisMinuteBucketWriter {
         long markerExpiresAt = eventTimestamp.plus(MARKER_RETENTION).plusNanos(999_999).toEpochMilli();
         String amount = minorUnits.toString();
         String fingerprint = RedisMinuteBucket.encodeTimestamp(eventTimestamp) + "|" + currencyCode + "|" + amount;
-        Long result = redis.execute(APPEND,
-                List.of(RedisMinuteBucket.summaryKey(minute), RedisMinuteBucket.prefixKey(minute),
-                        "transaction:aggregate:v1:event:" + eventId),
-                currencyCode, amount, RedisMinuteBucket.encodeTimestamp(ingestedAt),
-                RedisMinuteBucket.offset(minute, eventTimestamp), Long.toString(bucketExpiresAt),
-                Long.toString(markerExpiresAt), fingerprint);
-        return switch (Math.toIntExact(Objects.requireNonNull(result, "Redis did not return a write result"))) {
+        Long result;
+        try {
+            result = redis.execute(APPEND,
+                    List.of(RedisMinuteBucket.summaryKey(minute), RedisMinuteBucket.prefixKey(minute),
+                            "transaction:aggregate:v1:event:" + eventId),
+                    currencyCode, amount, RedisMinuteBucket.encodeTimestamp(ingestedAt),
+                    RedisMinuteBucket.offset(minute, eventTimestamp), Long.toString(bucketExpiresAt),
+                    Long.toString(markerExpiresAt), fingerprint);
+        } catch (RuntimeException exception) {
+            throw new RedisWriteFailedException("Redis aggregate write failed", exception);
+        }
+        if (result == null || result < Integer.MIN_VALUE || result > Integer.MAX_VALUE) {
+            throw new RedisWriteFailedException("Unexpected Redis write result: " + result);
+        }
+        return switch (result.intValue()) {
             case 0 -> AppendResult.SKIPPED;
             case 1 -> AppendResult.INSERTED;
             case 2 -> AppendResult.DUPLICATE;
             case 3 -> AppendResult.CONFLICT;
-            default -> throw new IllegalStateException("Unexpected Redis write result: " + result);
+            default -> throw new RedisWriteFailedException("Unexpected Redis write result: " + result);
         };
     }
 

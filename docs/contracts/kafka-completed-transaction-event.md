@@ -22,7 +22,7 @@ For example, `123.000` JPY, `123.4500` USD, and `123.456` KWD are accepted. `123
 - While the event ID is retained, an eligible delivery that reuses it with different transaction content is sent to the dead-letter topic, including after the original aggregate bucket expires.
 - Payloads that fail deserialization, such as malformed JSON, are sent to the dead-letter topic with their original bytes and a failure reason.
 - Events that deserialize successfully and are then rejected, including events with missing required fields, invalid amounts, or conflicting IDs, are sent to the dead-letter topic with the reserialized event and a failure reason. Reserialization can change the JSON representation of amounts and timestamps. Issue 03 tracks preservation of the original bytes and source offset handling when dead-letter publication fails. Valid events continue processing.
-- Redis write failures reach the Kafka error handler. The current policy attempts up to three retries with a one-second fixed backoff for retryable failures, then routes exhausted failures to the dead-letter topic. Issue 02 tracks keeping the source offset retryable after a failed Redis update.
+- Redis write failures, including writes with an uncertain result, are retried with a one-second fixed backoff and no retry limit. Kafka offsets remain uncommitted for failed records. Other retryable failures retain the three-retry policy and go to the dead-letter topic if exhausted.
 - Ingestion checks the event timestamp against the current 24-hour window before the Redis duplicate check. Events older than the window start or at or after the ingestion time are ignored.
 
 ## Example

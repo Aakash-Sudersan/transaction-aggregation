@@ -4,6 +4,7 @@ import java.util.HashMap;
 import java.util.Map;
 
 import com.example.transactionaggregation.domain.InvalidTransactionEventException;
+import com.example.transactionaggregation.persistence.redis.RedisWriteFailedException;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.serialization.ByteArraySerializer;
 import org.apache.kafka.common.serialization.Serializer;
@@ -46,8 +47,21 @@ public class KafkaListenerConfiguration {
                 deadLetterKafkaTemplate,
                 (record, exception) -> new TopicPartition(record.topic() + ".DLT", -1));
         DefaultErrorHandler errorHandler = new DefaultErrorHandler(recoverer, new FixedBackOff(1_000L, 3L));
+        errorHandler.addRetryableExceptions(RedisWriteFailedException.class);
+        errorHandler.setBackOffFunction((record, exception) -> isRedisWriteFailure(exception)
+                ? new FixedBackOff(1_000L, FixedBackOff.UNLIMITED_ATTEMPTS)
+                : null);
         errorHandler.addNotRetryableExceptions(InvalidTransactionEventException.class, ConflictingTransactionException.class);
         return errorHandler;
+    }
+
+    private static boolean isRedisWriteFailure(Throwable exception) {
+        for (Throwable cause = exception; cause != null; cause = cause.getCause()) {
+            if (cause instanceof RedisWriteFailedException) {
+                return true;
+            }
+        }
+        return false;
     }
 
     @Bean

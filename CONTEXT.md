@@ -19,6 +19,7 @@ Provide a public API, with no authentication required, that returns the sum of c
 - Run the HTTP API and Kafka consumer in one service. Kafka supplies completed transactions and Redis stores the serving aggregates in UTC event-time minute buckets.
 - Read the relevant Redis buckets on each request. Redis is the sole aggregate store. The service starts with Kafka and Redis and needs no relational database, fallback or data migration.
 - Return `503 Service Unavailable` with code `redis_unavailable` if Redis cannot serve the aggregate.
+- Retry failed Redis writes with a one-second backoff until processing succeeds. Keep failed records uncommitted.
 - Use a dead-letter topic for malformed events and conflicting event IDs. The [Kafka event contract](docs/contracts/kafka-completed-transaction-event.md) describes the current retry and payload behavior.
 
 See [ADR 0005](docs/adr/0005-redis-minute-bucket-aggregate.md), the [HTTP contract](docs/contracts/current-aggregate-api.md), and the [Redis storage notes](src/main/java/com/example/transactionaggregation/persistence/redis/README.md).
@@ -29,7 +30,7 @@ The provisional targets are one million events per day, about 116 events and 50 
 
 ## Deferred Work
 
-- Harden Redis write retries and Kafka offset handling, including offsets after dead-letter publication failures.
+- Verify delivery after Redis accepts an update but before Kafka commits its offset, and harden offset handling after dead-letter publication failures.
 - Preserve original Kafka bytes for records rejected after deserialization.
 - Configure the Kafka retention target, rebuild Redis from retained events, and gate aggregate reads on readiness and pipeline freshness.
 - Scale the API and consumer independently and benchmark sustained load, bursts, and recovery against the scaling targets.
