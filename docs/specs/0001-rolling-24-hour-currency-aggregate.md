@@ -1,8 +1,8 @@
 # Rolling 24-Hour Currency Aggregate
 
-**Status:** Draft for review  
-**Implementation:** Spring Boot 4.2.0, Java 21, Maven  
-**Source of truth:** [Project context](../../CONTEXT.md), [ADR 0001](../adr/0001-rolling-24-hour-transaction-aggregate.md), [ADR 0002](../adr/0002-relational-event-ledger.md), [ADR 0003](../adr/0003-spring-boot-service.md)
+- **Status:** Historical draft for the original relational design. See [ADR 0005](../adr/0005-redis-minute-bucket-aggregate.md) for the current design.
+- **Implementation:** Spring Boot 4.2.0, Java 21, Maven
+- **Original decision records:** [ADR 0001](../adr/0001-rolling-24-hour-transaction-aggregate.md), [ADR 0002](../adr/0002-relational-event-ledger.md), [ADR 0003](../adr/0003-spring-boot-service.md)
 
 ## Problem Statement
 

@@ -1,3 +1,3 @@
 # Spring Boot Service
 
-Build the transaction aggregation service with Spring Boot 4.2.0, Java 21, and Maven. Spring Boot 4.2.0 is the current stable release for this greenfield project, and the service can use Java's exact `BigDecimal` arithmetic. Hosting remains subject to the platform setup.
+Build the transaction aggregation service with Spring Boot 4.2.0, Java 21, and Maven. Use Java's `BigDecimal` to parse amounts exactly, with integer minor-unit aggregation as described in [ADR 0005](0005-redis-minute-bucket-aggregate.md). Hosting remains subject to the platform setup.

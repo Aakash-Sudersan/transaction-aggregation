@@ -6,38 +6,30 @@ Provide a public API, with no authentication required, that returns the sum of c
 
 ## Agreed Behavior
 
-- The window is UTC, inclusive at its start and exclusive at request time.
-- Include late events while their event timestamps remain inside the current window. Ignore future-dated and already-expired events.
+- The nominal window is UTC, inclusive at its start and exclusive at request time. Reads round the lower bound down to the minute, so a result can include stored events less than one minute older than the nominal start. The upper bound is exact.
+- Include late events while their event timestamps are within the 24-hour window at ingestion. Ignore events older than the ingestion window or at or after the ingestion time.
 - Consume completed transactions only. Refunds and reversals are out of scope.
-- Count an event ID once. Ignore redelivery of identical transaction content; quarantine reuse of an ID with conflicting content.
-- Preserve exact positive decimal amounts with `BigDecimal`; do not round or impose currency-specific scale validation in this service.
-- Return an empty totals map when the window contains no events. Do not convert currencies.
+- Keep event ID markers for 48 hours from event time. Ignore eligible redeliveries with identical transaction content and dead-letter eligible deliveries that reuse a retained ID with conflicting content.
+- Accept positive amounts exactly representable in the currency's ISO 4217 minor units. Sum integer minor units and return canonical decimal strings. Do not round amounts or convert currencies.
+- Return an empty totals map and a null `last_updated_utc` when no transactions qualify.
 
-## Initial Architecture
+## Current Architecture
 
 - Build the service with Spring Boot 4.2.0 and Java 21, using Maven.
-- Consume Kafka events into a relational event table with a unique event ID.
-- Calculate currency totals from the event table on each API request.
-- Use a dead-letter topic for malformed events and conflicting event IDs. Retry transient database failures and commit Kafka offsets only after successful database writes.
-- Expose the aggregate API publicly without authentication.
-- If the database is unavailable, return `503 Service Unavailable` with a machine-readable error instead of stale totals.
-- Assume the relational database recovers with all committed event rows after an outage. Resume Kafka consumption from committed offsets; database-loss recovery and Kafka replay/backfill are deferred.
-- Prefer the organization's existing relational database. If this is greenfield, PostgreSQL is the recommended database default.
-- Recommended initial retention: keep event rows for 48 hours after event time, giving a 24-hour operational buffer beyond the aggregation window.
-- Recommended deployment: one service for the API and Kafka consumer at first, with clear component boundaries so they can be split or scaled independently if needed.
+- Run the HTTP API and Kafka consumer in one service. Kafka supplies completed transactions and Redis stores the serving aggregates in UTC event-time minute buckets.
+- Read the relevant Redis buckets on each request. Redis is the sole aggregate store. The service starts with Kafka and Redis and needs no relational database, fallback or data migration.
+- Return `503 Service Unavailable` with code `redis_unavailable` if Redis cannot serve the aggregate.
+- Use a dead-letter topic for malformed events and conflicting event IDs. The [Kafka event contract](docs/contracts/kafka-completed-transaction-event.md) describes the current retry and payload behavior.
 
-## Initial Targets
+See [ADR 0005](docs/adr/0005-redis-minute-bucket-aggregate.md), the [HTTP contract](docs/contracts/current-aggregate-api.md), and the [Redis storage notes](src/main/java/com/example/transactionaggregation/persistence/redis/README.md).
 
-- Average 100,000 events per day; provisional peak 10 times the average (about 11.6 events per second).
-- About one API request per second.
-- Event visibility within 10 seconds.
-- API response time under 500 ms at the 95th percentile.
+## Scaling Targets
 
-These are planning assumptions to revisit with observed traffic. Pre-aggregation is a later option if query performance misses the API target.
+The provisional targets are one million events per day, about 116 events and 50 GET requests per second sustained, and five-minute bursts of about 1,160 events and 500 GET requests per second. Targets for validation include event visibility within 10 seconds, API response time under 500 ms at p95, and a Redis rebuild within 10 minutes.
 
-## Deferred Platform Details
+## Deferred Work
 
-- Confirm whether an existing organization stack or producer schema governs the implementation.
-- Select the concrete database product and hosting environment from available platform standards.
-- Use the platform's standard Kafka dead-letter retention and manual repair/replay process.
-- Define the complete API error-body schema and the exact dead-letter envelope during implementation.
+- Harden Redis write retries and Kafka offset handling, including offsets after dead-letter publication failures.
+- Preserve original Kafka bytes for records rejected after deserialization.
+- Configure the Kafka retention target, rebuild Redis from retained events, and gate aggregate reads on readiness and pipeline freshness.
+- Scale the API and consumer independently and benchmark sustained load, bursts, and recovery against the scaling targets.

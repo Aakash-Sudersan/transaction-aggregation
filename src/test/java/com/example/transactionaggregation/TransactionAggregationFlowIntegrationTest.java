@@ -2,9 +2,6 @@ package com.example.transactionaggregation;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.verify;
 
 import java.math.BigDecimal;
 import java.net.URI;
@@ -25,13 +22,11 @@ import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Predicate;
 
-import com.example.transactionaggregation.persistence.JdbcTransactionEventRepository;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.apache.kafka.common.serialization.ByteArrayDeserializer;
 import org.apache.kafka.common.serialization.StringDeserializer;
-import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.MethodOrderer;
 import org.junit.jupiter.api.Order;
@@ -51,12 +46,10 @@ import org.springframework.kafka.support.KafkaHeaders;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
-import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.kafka.KafkaContainer;
-import org.testcontainers.postgresql.PostgreSQLContainer;
 import org.testcontainers.utility.DockerImageName;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
@@ -75,9 +68,6 @@ class TransactionAggregationFlowIntegrationTest {
     private static final JsonMapper JSON = new JsonMapper();
 
     @Container
-    static final PostgreSQLContainer postgres = new PostgreSQLContainer("postgres:18-alpine");
-
-    @Container
     static final KafkaContainer kafka = new KafkaContainer(
             DockerImageName.parse("apache/kafka-native:3.8.0"));
 
@@ -88,17 +78,11 @@ class TransactionAggregationFlowIntegrationTest {
 
     @DynamicPropertySource
     static void configureInfrastructure(DynamicPropertyRegistry registry) {
-        registry.add("spring.datasource.url", postgres::getJdbcUrl);
-        registry.add("spring.datasource.username", postgres::getUsername);
-        registry.add("spring.datasource.password", postgres::getPassword);
         registry.add("spring.kafka.bootstrap-servers", kafka::getBootstrapServers);
         registry.add("spring.kafka.consumer.group-id", () -> GROUP_ID);
         registry.add("spring.data.redis.host", redis::getHost);
         registry.add("spring.data.redis.port", () -> redis.getMappedPort(6379));
     }
-
-    @MockitoSpyBean
-    private JdbcTransactionEventRepository jdbcRepository;
 
     @Autowired
     private TestClock clock;
@@ -119,12 +103,6 @@ class TransactionAggregationFlowIntegrationTest {
             connection.serverCommands().flushDb();
             return null;
         });
-    }
-
-    @AfterEach
-    void activePathsNeverTouchTheJdbcLedger() {
-        verify(jdbcRepository, never()).insertIfAbsent(any(), any());
-        verify(jdbcRepository, never()).aggregateSince(any(), any());
     }
 
     @Test

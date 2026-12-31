@@ -1,6 +1,6 @@
 # ADR-0002: Relational Event Ledger and Query-Time Aggregation
 
-- **Status:** Accepted
+- **Status:** Superseded by [ADR 0005](0005-redis-minute-bucket-aggregate.md)
 - **Date:** 2026-12-15
 
 ## Context

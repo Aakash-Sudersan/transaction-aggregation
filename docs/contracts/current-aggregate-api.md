@@ -9,8 +9,8 @@ The endpoint is public and does not require authentication. Clients can call it 
 
 ## Response
 
-The API returns a successful response with an empty `totals` map when no qualifying transactions exist.
-If Redis cannot serve the aggregate, the API returns `503 Service Unavailable` with the existing error fields and a machine-readable `redis_unavailable` code. Kafka replay after Redis data loss and readiness and freshness checks are tracked separately.
+The API returns `200 OK` with an empty `totals` map and a null `last_updated_utc` when the Redis read succeeds and no stored transactions qualify. A reachable Redis store can return an empty result after data loss.
+If Redis cannot serve the aggregate, the API returns `503 Service Unavailable` with a machine-readable `redis_unavailable` code. Issue 04 tracks Kafka replay after Redis data loss. Issue 05 tracks readiness and pipeline freshness checks.
 
 ```json
 {
@@ -43,6 +43,6 @@ If Redis cannot serve the aggregate, the API returns `503 Service Unavailable` w
 | `calculated_at_utc` | string | UTC RFC 3339 calculation time, equal to `window_end_utc`. |
 | `totals` | object | Map from uppercase ISO 4217 currency code to an exact decimal-string total in plain notation, with no exponent and unnecessary trailing zeroes removed. No currency conversion is performed. |
 
-Totals are returned as canonical decimal strings to preserve precision and serialize equal values consistently for clients. Late-arriving events join the aggregate when their timestamps are eligible at ingestion. Rounding the read’s lower boundary down to the UTC minute can include stored events less than one minute older than the nominal window start. The upper boundary is exact, including subsecond precision. The endpoint is planned for a response time under 500 ms at the 95th percentile, with event visibility within 10 seconds.
+Totals are summed as integer minor units and returned as canonical decimal strings to preserve precision and serialize equal values consistently for clients. Late-arriving events join the aggregate when their timestamps are eligible at ingestion. Rounding the read’s lower boundary down to the UTC minute can include stored events less than one minute older than the nominal window start. The upper boundary is exact, including subsecond precision. Issue 07 tracks verification of response times under 500 ms at p95 and event visibility within 10 seconds under the planned load.
 
 Other service-failure status codes remain to be specified.
