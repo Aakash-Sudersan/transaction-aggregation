@@ -61,8 +61,8 @@ the legacy aggregate. All three key types use the existing expiry rules in every
 There are no permanent per-generation keys in this layout. Allocate unique, never-reused IDs
 for future rebuild attempts and budget for overlapping generations until retained keys expire.
 
-PR 04.3/04.4 will introduce authoritative active-generation selection, distributed write
-fencing/leases and readiness/promotion. Until then the default methods always serve legacy.
+PR 04.4 will integrate authoritative active-generation selection and distributed write fencing
+with the rebuild coordination primitive. Until then the default methods always serve legacy.
 Future callers must use the authoritative generation for both reader and writer, including
 markers, and bind all reads within an attempt to the same generation. Guard the selected
 generation at the atomic write boundary and coordinate promotion with that fence so stale
@@ -85,6 +85,50 @@ This continues to detect conflicting reuse after the original bucket expires.
 There are up to two hashes per retained minute and one marker per retained event. Prefix storage
 grows with the number of distinct event offsets per currency, with up to 11 new fields per
 inserted event.
+
+## Rebuild coordination
+
+`RedisRebuildCoordination` is an isolated primitive for a single Redis primary. Its authoritative
+key is `transaction:aggregate:v1:control`, outside all bucket and marker key families. The
+persistent string record is `status|generation|owner-token|expires-at-ms`. A missing record means
+`UNINITIALIZED`. `rebuilding|g|token|expiry` identifies a candidate with a lease, and
+`rebuilding|g||0` identifies an abandoned candidate. `ready|g||0` names the serving generation.
+The key itself has no TTL. The lease expires logically when the primary's `TIME` in milliseconds
+reaches its stored expiry. An expired record remains rebuilding, and inspection reports no live
+owner or expiry. A corrupt record or Redis error fails the operation.
+
+- `tryAcquire(ttl)` generates independent UUIDs for the candidate generation and owner token.
+  It returns a lease only if there is no unexpired owner. The successful transition atomically
+  records the candidate and invalidates readiness, even when the previous state was ready.
+- `renew(lease, ttl)` renews from Redis time only if that exact candidate/token pair still owns a
+  live lease. TTL is bounded to 1 ms through 10 minutes, with sub-millisecond fractions rounded down.
+- `release(lease)` abandons the candidate and consumes its live lease. Expiry and release both leave
+  the aggregate unavailable. Takeover always acquires a fresh generation.
+- `markReady(lease)` consumes a live lease and records its candidate as ready in one transition.
+  The caller must first establish replay completion and catch-up, then coordinate the ingestion
+  handoff. No runtime caller invokes this operation in PR 04.3.
+- `inspect()` returns a snapshot of the status, generation and any live lease and expiry. It can
+  establish ownership at observation time via `State.owns(lease)`. A denied transition returns
+  false (or an empty acquisition result). Redis failures propagate, so a lost response leaves the
+  caller uncertain whether a transition committed; inspection can resolve the current state.
+
+`redis/rebuild-control.lua` reads and validates the control record, obtains Redis server time,
+then performs at most one `SET` per transition. Candidate writers in PR 04.4 must evaluate the
+same ownership predicate within their bucket/marker mutation script, using the control key as a
+script key: the record must be rebuilding, the stored generation and token must equal the
+candidate and owner supplied by the caller, and expiry must be strictly greater than Redis time.
+Perform this check before any write, with the selected generation's own data keys. Active writers
+must similarly require ready status and the expected generation within their mutation script.
+Inspection followed by a separate write is subject to takeover or promotion between commands.
+Promotion uses the same live candidate/owner test. Readers must validate readiness and generation
+around their selected-generation read attempt before returning results.
+
+If Redis loses the control key, inspection reports uninitialized even when some aggregate keys
+survive, and no old lease can renew, release, write under the future fence or promote. A fresh
+acquisition starts a new candidate. Full Redis loss likewise starts a fresh build. This protocol
+assumes a single authoritative primary, no eviction, and that partial data loss or rollback of
+Redis persistence is handled by invalidating the control record and rebuilding. UUID generation
+IDs must never be reused. Expired or abandoned data keys age out under the existing retention rules.
 
 ## Rolling reads
 
