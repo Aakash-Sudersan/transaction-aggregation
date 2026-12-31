@@ -30,6 +30,15 @@ for every write using the exact command and arguments. Redis write failures and 
 The Kafka error handler retries these failures with a one-second fixed backoff and no retry
 limit, leaving the failed source record uncommitted.
 
+## Generation namespaces
+
+`RedisAggregateNamespace` identifies a generation independently of its serving or rebuilding role.
+Generation IDs are case-sensitive, 1–64 ASCII letters, digits, underscores or hyphens. The
+reserved ID `v1` identifies `RedisAggregateNamespace.LEGACY`. The original writer and reader
+methods select this namespace by default, so an upgrade can continue using existing v1 data
+without renaming or migrating keys. The explicit overloads `append(namespace, ...)` and
+`currentAggregate(namespace)` select a single generation for the entire operation.
+
 For the UTC epoch minute `m` containing the event timestamp, the script uses these keys.
 
 | Key | Value |
@@ -37,6 +46,29 @@ For the UTC epoch minute `m` containing the event timestamp, the script uses the
 | `transaction:aggregate:v1:minute:<m>` | Hash of currency code → whole-minute aggregate |
 | `transaction:aggregate:v1:minute:<m>:prefix` | Hash of `<currency>:<offset-prefix>` → aggregate for that prefix |
 | `transaction:aggregate:v1:event:<event-id>` | String `<encoded event timestamp>\|<currency>\|<minor units>` |
+
+For any other generation ID `g`, the equivalent keys are:
+
+| Key | Value |
+| --- | --- |
+| `transaction:aggregate:v1:generation:<g>:minute:<m>` | Whole-minute hash |
+| `transaction:aggregate:v1:generation:<g>:minute:<m>:prefix` | Offset-prefix hash |
+| `transaction:aggregate:v1:generation:<g>:event:<event-id>` | Event fingerprint marker |
+
+An identical event ID in distinct generations has independent deduplication and conflict
+checks. A fresh generation therefore starts empty and can receive a replay without modifying
+the legacy aggregate. All three key types use the existing expiry rules in every generation.
+There are no permanent per-generation keys in this layout. Allocate unique, never-reused IDs
+for future rebuild attempts and budget for overlapping generations until retained keys expire.
+
+PR 04.3/04.4 will introduce authoritative active-generation selection, distributed write
+fencing/leases and readiness/promotion. Until then the default methods always serve legacy.
+Future callers must use the authoritative generation for both reader and writer, including
+markers, and bind all reads within an attempt to the same generation. Guard the selected
+generation at the atomic write boundary and coordinate promotion with that fence so stale
+writers cannot silently update a former active generation. Only a caught-up, ready generation
+may be promoted for serving. The explicit storage methods themselves confer no readiness or
+write authority.
 
 Each hash field value is `<decimal minor-unit total>|<latest ingestion time>`. The ingestion time is 17
 decimal digits for epoch seconds shifted by subtracting Java's `Instant.MIN.getEpochSecond()`,

@@ -9,12 +9,16 @@ final class RedisMinuteBucket {
 
     private RedisMinuteBucket() {}
 
-    static String summaryKey(Instant minute) {
-        return "transaction:aggregate:v1:minute:" + epochMinute(minute.getEpochSecond());
+    static String summaryKey(RedisAggregateNamespace namespace, Instant minute) {
+        return namespace.keyPrefix() + "minute:" + epochMinute(minute.getEpochSecond());
     }
 
-    static String prefixKey(Instant minute) {
-        return summaryKey(minute) + ":prefix";
+    static String prefixKey(RedisAggregateNamespace namespace, Instant minute) {
+        return summaryKey(namespace, minute) + ":prefix";
+    }
+
+    static String markerKey(RedisAggregateNamespace namespace, String eventId) {
+        return namespace.keyPrefix() + "event:" + eventId;
     }
 
     static long epochMinute(long epochSecond) {
