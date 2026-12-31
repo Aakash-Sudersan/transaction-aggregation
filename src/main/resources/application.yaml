@@ -19,5 +19,10 @@ spring:
 app:
   kafka:
     completed-topic: ${KAFKA_COMPLETED_TOPIC:completed-transactions}
+    admission:
+      timestamp-type: ${KAFKA_ADMISSION_TIMESTAMP_TYPE:LogAppendTime}
+      max-future-skew: ${KAFKA_ADMISSION_MAX_FUTURE_SKEW:5s}
     listener:
       enabled: ${KAFKA_LISTENER_ENABLED:true}
+    rebuild:
+      enabled: ${KAFKA_REBUILD_ENABLED:true}

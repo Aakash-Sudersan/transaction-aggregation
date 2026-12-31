@@ -17,6 +17,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.LongSupplier;
 
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.dao.DataAccessException;
 import org.springframework.data.redis.core.RedisCallback;
@@ -34,17 +35,29 @@ public final class RedisAggregateReader {
     private final StringRedisTemplate redis;
     private final Clock clock;
     private final LongSupplier redisEpochMinute;
+    private final String admissionType;
 
     @Autowired
-    public RedisAggregateReader(StringRedisTemplate redis, Clock clock) {
+    public RedisAggregateReader(StringRedisTemplate redis, Clock clock,
+                                @Value("${app.kafka.admission.timestamp-type}") String admissionType) {
         this(redis, clock, () -> RedisMinuteBucket.epochMinute(redis.execute(
-                (RedisCallback<Long>) connection -> connection.serverCommands().time(TimeUnit.SECONDS))));
+                (RedisCallback<Long>) connection -> connection.serverCommands().time(TimeUnit.SECONDS))), admissionType);
+    }
+
+    public RedisAggregateReader(StringRedisTemplate redis, Clock clock) {
+        this(redis, clock, (String) null);
     }
 
     RedisAggregateReader(StringRedisTemplate redis, Clock clock, LongSupplier redisEpochMinute) {
+        this(redis, clock, redisEpochMinute, null);
+    }
+
+    private RedisAggregateReader(StringRedisTemplate redis, Clock clock, LongSupplier redisEpochMinute,
+                                 String admissionType) {
         this.redis = redis;
         this.clock = clock;
         this.redisEpochMinute = redisEpochMinute;
+        this.admissionType = admissionType;
     }
 
     /**
@@ -53,6 +66,21 @@ public final class RedisAggregateReader {
      */
     public Result currentAggregate() {
         return currentAggregate(RedisAggregateNamespace.LEGACY);
+    }
+
+    /** Reads only the authoritative serving generation and revalidates it before returning. */
+    public Result currentActiveAggregate() {
+        try {
+            var coordination = new RedisRebuildCoordination(redis);
+            var generation = coordination.requireReadyGeneration(admissionType);
+            Result result = currentAggregate(generation);
+            if (!generation.equals(coordination.requireReadyGeneration(admissionType))) {
+                throw new RedisAggregateUnavailableException("Redis aggregate generation changed during read");
+            }
+            return result;
+        } catch (RuntimeException exception) {
+            throw new RedisAggregateUnavailableException("Redis active aggregate read failed", exception);
+        }
     }
 
     /** Reads the rolling aggregate for the selected generation. */

@@ -32,7 +32,7 @@ class TransactionAggregationServiceTest {
     @Test
     void returnsCurrencyTotalsAndTheExactRollingWindow() {
         Instant lastUpdatedAt = Instant.parse("2026-12-24T11:58:00Z");
-        when(reader.currentAggregate())
+        when(reader.currentActiveAggregate())
                 .thenReturn(new RedisAggregateReader.Result(WINDOW_START, REQUEST_TIME, lastUpdatedAt,
                         Map.of("USD", "123.45", "EUR", "75.1")));
 
@@ -47,7 +47,7 @@ class TransactionAggregationServiceTest {
 
     @Test
     void returnsEmptyTotalsAndNullLastUpdatedWhenNoEventsQualify() {
-        when(reader.currentAggregate())
+        when(reader.currentActiveAggregate())
                 .thenReturn(new RedisAggregateReader.Result(WINDOW_START, REQUEST_TIME, null, Map.of()));
 
         var response = service.currentAggregate();

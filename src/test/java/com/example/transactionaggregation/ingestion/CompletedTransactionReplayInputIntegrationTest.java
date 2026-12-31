@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -24,6 +25,7 @@ import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.common.TopicPartition;
+import org.apache.kafka.common.record.TimestampType;
 import org.apache.kafka.common.config.ConfigResource;
 import org.apache.kafka.common.config.TopicConfig;
 import org.apache.kafka.common.serialization.ByteArraySerializer;
@@ -43,6 +45,7 @@ import org.testcontainers.utility.DockerImageName;
 @Testcontainers(disabledWithoutDocker = true)
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.NONE, properties = {
+        "app.kafka.admission.timestamp-type=CreateTime",
         "app.kafka.listener.enabled=false",
         "app.kafka.completed-topic=replay-input-test",
         "spring.kafka.consumer.group-id=replay-test-live-group"
@@ -83,6 +86,7 @@ class CompletedTransactionReplayInputIntegrationTest {
             assertThat(config.get(TopicConfig.RETENTION_MS_CONFIG).value()).isEqualTo("604800000");
             assertThat(config.get(TopicConfig.RETENTION_BYTES_CONFIG).value()).isEqualTo("-1");
             assertThat(config.get(TopicConfig.CLEANUP_POLICY_CONFIG).value()).isEqualTo("delete");
+            assertThat(config.get(TopicConfig.MESSAGE_TIMESTAMP_TYPE_CONFIG).value()).isEqualTo("CreateTime");
 
             admin.incrementalAlterConfigs(Map.of(resource, List.of(new AlterConfigOp(
                     new ConfigEntry(TopicConfig.RETENTION_MS_CONFIG, "1209600000"), AlterConfigOp.OpType.SET))))
@@ -90,6 +94,30 @@ class CompletedTransactionReplayInputIntegrationTest {
             kafkaAdmin.createOrModifyTopics(completedTransactionTopic);
             config = admin.describeConfigs(List.of(resource)).all().get(10, TimeUnit.SECONDS).get(resource);
             assertThat(config.get(TopicConfig.RETENTION_MS_CONFIG).value()).isEqualTo("1209600000");
+        }
+    }
+
+    @Test
+    void brokerAppendTimestampIsVerifiedAndMismatchedTopicIsRejected() throws Exception {
+        String topic = "trusted-clock-" + UUID.randomUUID();
+        try (Admin admin = admin(); var producer = producer()) {
+            var declaration = new CompletedTopicConfiguration().completedTransactionTopic(topic, "LogAppendTime");
+            admin.createTopics(List.of(declaration)).all().get(10, TimeUnit.SECONDS);
+            var brokerPolicy = new KafkaAdmissionPolicy(kafkaAdmin, topic, "LogAppendTime",
+                    Clock.systemUTC(), Duration.ofSeconds(5));
+            brokerPolicy.verifyTopic(TIMEOUT);
+            var wrongPolicy = new KafkaAdmissionPolicy(kafkaAdmin, topic, "CreateTime",
+                    Clock.systemUTC(), Duration.ofSeconds(5));
+            assertThatThrownBy(() -> wrongPolicy.verifyTopic(TIMEOUT))
+                    .isInstanceOf(com.example.transactionaggregation.persistence.redis.RedisWriteFailedException.class);
+            long supplied = Instant.now().minus(Duration.ofHours(2)).toEpochMilli();
+            producer.send(new ProducerRecord<>(topic, 0, supplied, null, new byte[]{1})).get(10, TimeUnit.SECONDS);
+            try (var cursor = new CompletedTransactionReplayInput(consumerFactory, topic).open(TIMEOUT)) {
+                var record = drain(cursor).getFirst();
+                assertThat(record.timestampType()).isEqualTo(TimestampType.LOG_APPEND_TIME);
+                assertThat(record.timestamp()).isGreaterThan(supplied);
+                assertThat(brokerPolicy.admissionTime(record)).isEqualTo(Instant.ofEpochMilli(record.timestamp()));
+            }
         }
     }
 
@@ -137,6 +165,9 @@ class CompletedTransactionReplayInputIntegrationTest {
                 assertThat(first.headers().lastHeader("source").value()).containsExactly(7);
                 assertThat(records.stream().filter(record -> record.partition() == 1).findFirst().orElseThrow().value()).isNull();
                 assertThat(cursor.readBatch()).isEmpty();
+                var originalBoundary = cursor.endOffsets();
+                cursor.verifyBoundary();
+                assertThat(cursor.endOffsets()).isEqualTo(originalBoundary);
 
                 assertThat(cursor.recaptureEndOffsets()).containsExactlyInAnyOrderEntriesOf(Map.of(p0, 512L, p1, 1L, p2, 1L));
                 assertThat(drain(cursor)).hasSize(2).anySatisfy(record -> {

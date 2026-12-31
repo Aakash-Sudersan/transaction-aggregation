@@ -150,6 +150,23 @@ public class CompletedTransactionReplayInput {
             if (!isComplete()) {
                 throw new IllegalStateException("Drain the current replay boundary before recapturing");
             }
+            Map<TopicPartition, Long> ends = validatedEnds();
+            endOffsets = Map.copyOf(ends);
+            consumer.resume(positions.keySet());
+            pauseCompletedPartitions();
+            return endOffsets;
+        }
+
+        /** Recheck the drained boundary and topology without moving the captured end. */
+        public void verifyBoundary() {
+            ensureOpen();
+            if (!isComplete()) {
+                throw new IllegalStateException("Drain the current replay boundary before validation");
+            }
+            validatedEnds();
+        }
+
+        private Map<TopicPartition, Long> validatedEnds() {
             if (!partitions().equals(positions.keySet())) {
                 throw new IllegalStateException("Completed topic partition set changed during replay");
             }
@@ -161,10 +178,7 @@ public class CompletedTransactionReplayInput {
                     throw new IllegalStateException("Retained replay range changed for " + partition);
                 }
             }
-            endOffsets = Map.copyOf(ends);
-            consumer.resume(positions.keySet());
-            pauseCompletedPartitions();
-            return endOffsets;
+            return ends;
         }
 
         private void pauseCompletedPartitions() {

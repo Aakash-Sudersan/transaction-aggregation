@@ -13,7 +13,7 @@ public class TransactionAggregationService {
     }
 
     public AggregateResponse currentAggregate() {
-        var aggregate = reader.currentAggregate();
+        var aggregate = reader.currentActiveAggregate();
         return new AggregateResponse(aggregate.windowStart(), aggregate.windowEnd(), aggregate.lastUpdatedAt(),
                 aggregate.windowEnd(), aggregate.totals());
     }
