@@ -4,6 +4,7 @@ local currency, amount, ingested_at, offset, bucket_expires_at, marker_expires_a
 if role ~= 'storage' then
     if generation == 'v1' then return 4 end
     local raw = redis.call('GET', KEYS[4])
+    local offset_state = KEYS[6] or KEYS[5]
     if role == 'active' then
         if raw ~= 'ready|' .. generation .. '||0' then return 4 end
     elseif role == 'candidate' then
@@ -15,22 +16,63 @@ if role ~= 'storage' then
         local time = redis.call('TIME')
         local now = time[1] * 1000 + math.floor(time[2] / 1000)
         if expiry <= now then return 4 end
+        local deadline = tonumber(redis.call('HGET', offset_state, 'deadline'))
+        if not deadline or deadline > 9007199254740991 or deadline <= now then return 4 end
     else
         return redis.error_reply('Invalid aggregate write role')
     end
+    if redis.call('HGET', offset_state, 'generation') ~= generation then
+        return redis.error_reply('Missing or inconsistent aggregate offset state')
+    end
 end
 local record_aware = partition and partition ~= '-1'
-if record_aware and role == 'active' then
-    local boundary = redis.call('HGET', KEYS[6], partition)
-    if boundary and (#boundary ~= 19 or not string.match(boundary, '^%d+$')) then
-        return redis.error_reply('Invalid aggregate replay coverage')
+local writes = {}
+local function apply_writes()
+    for _, write in ipairs(writes) do
+        if not redis.acl_check_cmd(unpack(write)) then
+            return redis.error_reply('NOPERM Aggregate write denied for ' .. write[1])
+        end
     end
-    if boundary and record_offset < boundary then
-        if redis.call('HEXISTS', KEYS[7], record_offset) == 1 then return 3 end
-        return 2
+    for _, write in ipairs(writes) do redis.call(unpack(write)) end
+    return 1
+end
+
+local conflict_field
+if record_aware then
+    conflict_field = 'conflict:' .. partition .. ':' .. record_offset
+    if role == 'active' then
+        local boundary = redis.call('HGET', KEYS[6], partition)
+        local applied = redis.call('HGET', KEYS[6], 'applied:' .. partition)
+        for _, value in pairs({boundary = boundary, applied = applied}) do
+            if value and (#value ~= 19 or not string.match(value, '^%d+$')) then
+                return redis.error_reply('Invalid aggregate offset state')
+            end
+        end
+        if (boundary and record_offset < boundary) or (applied and record_offset <= applied) then
+            if redis.call('HEXISTS', KEYS[6], conflict_field) == 1 then return 3 end
+            return 2
+        end
     end
 end
-if skip == 'true' then return 0 end
+
+-- Advance the applied offset in the same script as its projection and retain conflict outcomes.
+-- Kafka delivers records for each assigned partition in offset order; the high watermark also
+-- fences delayed invocations from an earlier assignment.
+local function finish(result)
+    if record_aware then
+        if result == 3 then
+            writes[#writes + 1] = {'HSET', KEYS[6], conflict_field, '1'}
+        end
+        if role == 'active' then
+            writes[#writes + 1] = {'HSET', KEYS[6], 'applied:' .. partition, record_offset}
+        end
+    end
+    local applied = apply_writes()
+    if applied ~= 1 then return applied end
+    return result
+end
+
+if skip == 'true' then return finish(0) end
 
 local function valid_expiry(value)
     -- Redis expects integer milliseconds and Lua must be able to compare them exactly.
@@ -50,17 +92,6 @@ if not record_aware and not bucket_live then return 0 end
 
 -- A retained history marker carries the logical expiry for deterministic admission
 -- even when an older event's serving bucket or physical marker has expired.
-local writes = {}
-local function apply_writes()
-    for _, write in ipairs(writes) do
-        if not redis.acl_check_cmd(unpack(write)) then
-            return redis.error_reply('NOPERM Aggregate write denied for ' .. write[1])
-        end
-    end
-    for _, write in ipairs(writes) do redis.call(unpack(write)) end
-    return 1
-end
-
 local stored_fingerprint = redis.call('GET', KEYS[3])
 if record_aware then
     local history = redis.call('GET', KEYS[5])
@@ -73,20 +104,12 @@ if record_aware then
             return redis.error_reply('Inconsistent event ID partition during replay')
         end
         if tonumber(admission_ms) < tonumber(expiry) then
-            if previous_fingerprint == fingerprint then return 2 end
-            if role == 'candidate' then
-                -- Replay is independent of the live group. Remember conflicts for pending live records.
-                redis.call('HGET', KEYS[7], record_offset)
-                writes[#writes + 1] = {'HSET', KEYS[7], record_offset, '1'}
-                writes[#writes + 1] = {'EXPIRE', KEYS[7], 691200}
-                local applied = apply_writes()
-                if applied ~= 1 then return applied end
-            end
-            return 3
+            if previous_fingerprint == fingerprint then return finish(2) end
+            return finish(3)
         end
     elseif stored_fingerprint then
-        if stored_fingerprint == fingerprint then return 2 end
-        return 3
+        if stored_fingerprint == fingerprint then return finish(2) end
+        return finish(3)
     end
     writes[#writes + 1] = {'SET', KEYS[5], marker_expires_at .. '|' .. partition .. '|' .. fingerprint,
         'EX', 604800}
@@ -98,7 +121,7 @@ end
 if marker_live then
     writes[#writes + 1] = {'SET', KEYS[3], fingerprint, 'PXAT', marker_expires_at}
 end
-if not bucket_live then return apply_writes() end
+if not bucket_live then return finish(1) end
 
 -- Redis Lua numbers cannot represent arbitrary monetary totals. Add decimal digits with carry.
 local function add(left, right)
@@ -149,4 +172,4 @@ table.insert(writes, 1, {'HSET', KEYS[1], currency, total})
 table.insert(writes, 2, {'HSET', KEYS[2], unpack(updates)})
 table.insert(writes, 3, {'PEXPIREAT', KEYS[1], bucket_expires_at})
 table.insert(writes, 4, {'PEXPIREAT', KEYS[2], bucket_expires_at})
-return apply_writes()
+return finish(1)

@@ -22,7 +22,11 @@ import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
+import com.example.transactionaggregation.application.CompletedTransactionMapper;
+import com.example.transactionaggregation.ingestion.CompletedTransactionReplayInput;
+import com.example.transactionaggregation.ingestion.CompletedTransactionRebuild;
 import com.example.transactionaggregation.persistence.redis.RedisMinuteBucketWriter;
+import com.example.transactionaggregation.persistence.redis.RedisWriteFailedException;
 import com.example.transactionaggregation.persistence.redis.RedisRebuildCoordination;
 import org.apache.kafka.clients.admin.Admin;
 import org.apache.kafka.clients.admin.AdminClientConfig;
@@ -90,6 +94,12 @@ class TransactionAggregateRecoveryIntegrationTest {
     @Autowired
     KafkaListenerEndpointRegistry listeners;
 
+    @Autowired
+    CompletedTransactionReplayInput replayInput;
+
+    @Autowired
+    CompletedTransactionMapper mapper;
+
     @MockitoSpyBean
     RedisMinuteBucketWriter writer;
 
@@ -106,11 +116,16 @@ class TransactionAggregateRecoveryIntegrationTest {
                 .minus(Duration.ofHours(24)).plusMillis(1);
         Instant historical = admission.minus(Duration.ofHours(30));
         try (Admin admin = Admin.create(Map.of(AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG, KAFKA.getBootstrapServers()))) {
+            Instant discardedTime = admission.minus(Duration.ofDays(5));
+            publish("discarded-old", discardedTime, discardedTime.plusSeconds(1), "9");
+            Instant retainedTime = admission.minus(Duration.ofDays(4));
+            RecordMetadata retainedOld = publish("retained-old", retainedTime, retainedTime.plusSeconds(1), "9");
             publish("historical", historical, historical.plusSeconds(1), "9");
             publish("boundary", boundaryEvent, boundaryEvent.plusSeconds(1), "0.50");
             publish("future", admission.minusSeconds(1), admission.minusSeconds(2), "100");
             publish("kept", admission.minusSeconds(1), admission, "1.25");
             publish("kept", admission.minusSeconds(1), admission.plusMillis(1), "1.25");
+            publish("poison-exponent", admission.minusSeconds(1), admission.plusMillis(1), "1E+2147483647");
             RecordMetadata conflict = publish("historical", admission.minusSeconds(1), admission.plusMillis(2), "100");
             awaitCommitted(admin, conflict);
             long dltEnd = dltEnd(admin);
@@ -119,9 +134,17 @@ class TransactionAggregateRecoveryIntegrationTest {
 
             var replayEntered = new CountDownLatch(1);
             var allowReplay = new CountDownLatch(1);
+            var catchupEntered = new CountDownLatch(1);
+            var allowCatchup = new CountDownLatch(1);
+            var batches = new java.util.concurrent.atomic.AtomicInteger();
             doAnswer(invocation -> {
-                replayEntered.countDown();
-                assertThat(allowReplay.await(20, TimeUnit.SECONDS)).isTrue();
+                if (batches.incrementAndGet() == 1) {
+                    replayEntered.countDown();
+                    assertThat(allowReplay.await(20, TimeUnit.SECONDS)).isTrue();
+                } else if (batches.get() == 2) {
+                    catchupEntered.countDown();
+                    assertThat(allowCatchup.await(20, TimeUnit.SECONDS)).isTrue();
+                }
                 return invocation.callRealMethod();
             }).when(writer).appendCandidateBatch(any(), any());
 
@@ -143,16 +166,64 @@ class TransactionAggregateRecoveryIntegrationTest {
                     assertThat(dltEnd(admin)).isEqualTo(dltEnd);
                 });
                 allowReplay.countDown();
-                await().atMost(Duration.ofSeconds(20)).untilAsserted(() -> assertTotals("4.5"));
-                awaitCommitted(admin, during);
+                assertThat(catchupEntered.await(20, TimeUnit.SECONDS)).isTrue();
+                RecordMetadata lateCatchup = publish("late-catchup", admission, admission.plusMillis(5), "1.50");
+                await().during(Duration.ofSeconds(2)).atMost(Duration.ofSeconds(8)).untilAsserted(() -> {
+                    assertThat(response().statusCode()).isEqualTo(503);
+                    assertThat(committed(admin, lateCatchup)).isEqualTo(conflict.offset() + 1);
+                });
+                allowCatchup.countDown();
+                var firstReady = await().atMost(Duration.ofSeconds(20)).until(this::response,
+                        result -> result.statusCode() == 200);
+                assertThat(JSON.readTree(firstReady.body()).path("totals")).isEqualTo(JSON.readTree("{\"USD\":\"6\"}"));
+                awaitCommitted(admin, lateCatchup);
                 assertThat(dltEnd(admin)).isEqualTo(dltEnd + 1);
                 assertThat(coordination.inspect().generation()).isNotEqualTo(original);
-                RecordMetadata laterConflict = publish("historical", admission, admission.plusMillis(5), "200");
+                RecordMetadata laterConflict = publish("historical", admission, admission.plusMillis(6), "200");
                 awaitCommitted(admin, laterConflict);
                 assertThat(dltEnd(admin)).isEqualTo(dltEnd + 2);
-                assertTotals("4.5");
+                assertTotals("6");
                 System.out.println("Recovery correctness fixture elapsed ms: "
                         + Duration.ofNanos(System.nanoTime() - started).toMillis());
+
+                // Older truncated history passes the conservative cutoff. Lose the first owner's
+                // control while it is blocked, and let an independent rebuild instance take over.
+                admin.deleteRecords(Map.of(new TopicPartition(TOPIC, 0),
+                        RecordsToDelete.beforeOffset(retainedOld.offset()))).all().get(10, TimeUnit.SECONDS);
+                var staleEntered = new CountDownLatch(1);
+                var releaseStale = new CountDownLatch(1);
+                var staleResult = new CompletableFuture<Throwable>();
+                doAnswer(invocation -> {
+                    staleEntered.countDown();
+                    assertThat(releaseStale.await(20, TimeUnit.SECONDS)).isTrue();
+                    try {
+                        Object result = invocation.callRealMethod();
+                        staleResult.complete(null);
+                        return result;
+                    } catch (Throwable failure) {
+                        staleResult.complete(failure);
+                        throw failure;
+                    }
+                }).when(writer).appendCandidateBatch(any(), any());
+                redis.delete(RedisRebuildCoordination.CONTROL_KEY);
+                try {
+                    assertThat(staleEntered.await(20, TimeUnit.SECONDS)).isTrue();
+                    var stale = coordination.inspect().owner();
+                    assertThat(stale).isNotNull();
+                    redis.delete(RedisRebuildCoordination.CONTROL_KEY);
+                    var secondRebuild = new CompletedTransactionRebuild(
+                            new RedisRebuildCoordination(redis), new RedisMinuteBucketWriter(redis), replayInput, mapper);
+                    secondRebuild.recoverUnavailable();
+                    var winner = coordination.inspect().generation();
+                    assertThat(winner).isNotEqualTo(stale.candidate());
+                    assertThat(coordination.inspect().status()).isEqualTo(RedisRebuildCoordination.Status.READY);
+                    assertTotals("6");
+                    releaseStale.countDown();
+                    assertThat(staleResult.get(10, TimeUnit.SECONDS)).isInstanceOf(RedisWriteFailedException.class);
+                    assertThat(coordination.inspect().generation()).isEqualTo(winner);
+                } finally {
+                    releaseStale.countDown();
+                }
 
                 // A recently truncated retained log cannot establish the required history.
                 admin.deleteRecords(Map.of(new TopicPartition(TOPIC, 0),
@@ -167,6 +238,7 @@ class TransactionAggregateRecoveryIntegrationTest {
                 });
             } finally {
                 allowReplay.countDown();
+                allowCatchup.countDown();
             }
         }
     }

@@ -1,9 +1,7 @@
 package com.example.transactionaggregation.ingestion;
 
-import java.time.Instant;
-
 import com.example.transactionaggregation.application.CompletedTransactionMapper;
-import com.example.transactionaggregation.domain.CompletedTransaction;
+import org.apache.kafka.clients.consumer.ConsumerRecord;
 import com.example.transactionaggregation.persistence.redis.RedisMinuteBucketWriter;
 import org.springframework.stereotype.Service;
 
@@ -18,10 +16,10 @@ public class DefaultCompletedTransactionHandler implements CompletedTransactionH
     }
 
     @Override
-    public void handle(CompletedTransactionEvent event, Instant admissionTime, int partition, long offset) {
-        CompletedTransaction transaction = mapper.toDomain(event);
+    public void handle(ConsumerRecord<?, byte[]> record) {
+        var transaction = CompletedTransactionRecord.project(record, mapper);
         var result = writer.appendActive(transaction.eventId(), transaction.eventTimestamp(), transaction.currencyCode(),
-                transaction.amountMinorUnits(), admissionTime, partition, offset);
+                transaction.minorUnits(), transaction.admissionTime(), transaction.partition(), transaction.offset());
         if (result == RedisMinuteBucketWriter.AppendResult.CONFLICT) {
             throw new ConflictingTransactionException(transaction.eventId());
         }

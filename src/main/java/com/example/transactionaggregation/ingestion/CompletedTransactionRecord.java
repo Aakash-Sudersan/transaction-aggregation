@@ -1,6 +1,10 @@
 package com.example.transactionaggregation.ingestion;
 
 import java.time.Instant;
+import java.math.BigInteger;
+
+import com.example.transactionaggregation.application.CompletedTransactionMapper;
+import com.example.transactionaggregation.persistence.redis.RedisMinuteBucketWriter.CandidateRecord;
 
 import com.example.transactionaggregation.domain.InvalidTransactionEventException;
 import com.example.transactionaggregation.persistence.redis.RedisWriteFailedException;
@@ -15,7 +19,14 @@ final class CompletedTransactionRecord {
 
     private CompletedTransactionRecord() {}
 
-    static CompletedTransactionEvent decode(ConsumerRecord<?, byte[]> record) {
+    static CandidateRecord project(ConsumerRecord<?, byte[]> record, CompletedTransactionMapper mapper) {
+        var transaction = mapper.toDomain(decode(record));
+        BigInteger minorUnits = transaction.amountMinorUnits();
+        return new CandidateRecord(transaction.eventId(), transaction.eventTimestamp(), transaction.currencyCode(),
+                minorUnits, admissionTime(record), record.partition(), record.offset());
+    }
+
+    private static CompletedTransactionEvent decode(ConsumerRecord<?, byte[]> record) {
         if (record.value() == null) {
             throw new InvalidTransactionEventException("Transaction event payload is required (null Kafka value)");
         }

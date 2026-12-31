@@ -19,6 +19,7 @@ import org.springframework.stereotype.Component;
 @Component
 public final class RedisRebuildCoordination {
     public static final String CONTROL_KEY = "transaction:aggregate:v1:control";
+    static final String OFFSET_STATE_KEY = "transaction:aggregate:v1:offset-state";
     public static final Duration MAX_LEASE = Duration.ofMinutes(10);
     private static final DefaultRedisScript<String> CONTROL = new DefaultRedisScript<>();
 
@@ -85,7 +86,7 @@ public final class RedisRebuildCoordination {
             args.add(Integer.toString(partition));
             args.add(String.format(Locale.ROOT, "%019d", offset));
         });
-        String result = redis.execute(CONTROL, List.of(CONTROL_KEY, lease.candidate().keyPrefix() + "replay-boundary"),
+        String result = redis.execute(CONTROL, List.of(CONTROL_KEY, OFFSET_STATE_KEY),
                 args.toArray());
         return switch (Objects.requireNonNull(result, "Missing promotion result")) {
             case "1" -> true;
@@ -122,7 +123,7 @@ public final class RedisRebuildCoordination {
     }
 
     private String execute(String action, String generation, String token, String ttl) {
-        String result = redis.execute(CONTROL, List.of(CONTROL_KEY), action, generation, token, ttl);
+        String result = redis.execute(CONTROL, List.of(CONTROL_KEY, OFFSET_STATE_KEY), action, generation, token, ttl);
         if (result == null) {
             throw new RedisWriteFailedException("Missing Redis coordination result");
         }

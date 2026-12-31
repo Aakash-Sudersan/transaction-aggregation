@@ -1,4 +1,4 @@
--- KEYS[1]: persistent authoritative control record.
+-- KEYS[1]: persistent authoritative control record. KEYS[2]: generation-fenced offset outcomes.
 -- ARGV: action, candidate generation, owner token, lease duration in milliseconds.
 local key = KEYS[1]
 local action, candidate, token, ttl = ARGV[1], ARGV[2], ARGV[3], tonumber(ARGV[4])
@@ -22,12 +22,26 @@ end
 local time = redis.call('TIME')
 local now = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
 local live = status == 'rebuilding' and owner ~= '' and expiresAt > now
+local deadline
+if live then
+    if redis.call('HGET', KEYS[2], 'generation') ~= generation then
+        return redis.error_reply('Missing or inconsistent rebuild offset state')
+    end
+    deadline = tonumber(redis.call('HGET', KEYS[2], 'deadline'))
+    if not deadline or deadline > 9007199254740991 then
+        return redis.error_reply('Invalid aggregate rebuild deadline')
+    end
+    live = deadline > now
+end
 -- Reuse this predicate inside the candidate write and promotion scripts, before any mutation.
 local owns = live and generation == candidate and owner == token
 
 if action == 'inspect' then
     if not raw then
         return 'missing'
+    end
+    if status == 'ready' and redis.call('HGET', KEYS[2], 'generation') ~= generation then
+        return redis.error_reply('Missing or inconsistent aggregate offset state')
     end
     if status == 'rebuilding' and not live then
         return 'rebuilding|' .. generation .. '||0'
@@ -46,7 +60,11 @@ if action == 'acquire' or action == 'recover' or action == 'renew' then
     elseif not owns then
         return '0'
     end
-    nextRecord = 'rebuilding|' .. candidate .. '|' .. token .. '|' .. string.format('%.0f', now + ttl)
+    if action ~= 'renew' then
+        deadline = now + 600000
+    end
+    nextRecord = 'rebuilding|' .. candidate .. '|' .. token .. '|'
+        .. string.format('%.0f', math.min(now + ttl, deadline))
 elseif action == 'release' or action == 'ready' or action == 'promote' then
     if not owns then return '0' end
     local nextStatus = action == 'release' and 'rebuilding' or 'ready'
@@ -61,16 +79,25 @@ if action == 'promote' then
         fields[#fields + 1] = ARGV[i]
         fields[#fields + 1] = ARGV[i + 1]
     end
-    if #fields == 0 or redis.call('EXISTS', KEYS[2]) ~= 0 then
-        return redis.error_reply('Invalid or already recorded replay boundary')
+    if #fields == 0 or redis.call('HGET', KEYS[2], 'generation') ~= generation then
+        return redis.error_reply('Invalid replay offset state')
     end
     if not redis.acl_check_cmd('HSET', KEYS[2], unpack(fields))
-        or not redis.acl_check_cmd('EXPIRE', KEYS[2], 604800)
         or not redis.acl_check_cmd('SET', key, nextRecord) then
         return redis.error_reply('NOPERM Replay promotion denied')
     end
     redis.call('HSET', KEYS[2], unpack(fields))
-    redis.call('EXPIRE', KEYS[2], 604800)
+end
+
+if action == 'acquire' or action == 'recover' then
+    -- Only the newly acquired generation can subsequently write this shared hash.
+    if not redis.acl_check_cmd('DEL', KEYS[2])
+        or not redis.acl_check_cmd('HSET', KEYS[2], 'generation', candidate, 'deadline', string.format('%.0f', deadline))
+        or not redis.acl_check_cmd('SET', key, nextRecord) then
+        return redis.error_reply('NOPERM Rebuild acquisition denied')
+    end
+    redis.call('DEL', KEYS[2])
+    redis.call('HSET', KEYS[2], 'generation', candidate, 'deadline', string.format('%.0f', deadline))
 end
 
 -- One mutation commits status, candidate and lease together. SET also removes any key TTL.

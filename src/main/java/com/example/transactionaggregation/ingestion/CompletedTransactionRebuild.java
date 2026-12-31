@@ -10,7 +10,6 @@ import java.util.Set;
 import java.util.stream.Collectors;
 
 import com.example.transactionaggregation.application.CompletedTransactionMapper;
-import com.example.transactionaggregation.domain.CompletedTransaction;
 import com.example.transactionaggregation.domain.InvalidTransactionEventException;
 import com.example.transactionaggregation.persistence.redis.RedisMinuteBucketWriter;
 import com.example.transactionaggregation.persistence.redis.RedisMinuteBucketWriter.CandidateRecord;
@@ -63,10 +62,18 @@ public class CompletedTransactionRebuild {
                 attempt.drain(cursor);
                 attempt.verifyHistory();
                 attempt.check();
-                boundary = cursor.recaptureEndOffsets();
-                attempt.drain(cursor);
-                attempt.check();
-                cursor.verifyBoundary();
+                // Require a fresh broker observation with no remaining records after each drain.
+                boundary = cursor.endOffsets();
+                while (true) {
+                    attempt.check();
+                    Map<TopicPartition, Long> observed = cursor.recaptureEndOffsets();
+                    attempt.check();
+                    if (observed.equals(boundary)) {
+                        break;
+                    }
+                    boundary = observed;
+                    attempt.drain(cursor);
+                }
             }
             attempt.check();
             Map<Integer, Long> coverage = boundary.entrySet().stream().collect(Collectors.toUnmodifiableMap(
@@ -95,7 +102,7 @@ public class CompletedTransactionRebuild {
         private final RedisRebuildCoordination.Lease lease;
         private final long started = System.nanoTime();
         private long renewed = started;
-        private final Instant historyCutoff = Instant.now().minus(Duration.ofHours(72));
+        private final Instant historyCutoff = Instant.now().minus(Duration.ofHours(72).plusMinutes(1));
         private final Set<TopicPartition> unverifiedHistory = new HashSet<>();
 
         private Attempt(RedisRebuildCoordination.Lease lease) {
@@ -134,7 +141,7 @@ public class CompletedTransactionRebuild {
                 for (var record : cursor.readBatch()) {
                     check();
                     var partition = new TopicPartition(record.topic(), record.partition());
-                    if (unverifiedHistory.remove(partition)
+                    if (record.timestamp() >= 0 && unverifiedHistory.remove(partition)
                             && CompletedTransactionRecord.admissionTime(record).isAfter(historyCutoff)) {
                         throw new IllegalStateException("Retained history begins too recently for " + partition);
                     }
@@ -147,16 +154,12 @@ public class CompletedTransactionRebuild {
         }
 
         private CandidateRecord project(ConsumerRecord<byte[], byte[]> record) {
-            final CompletedTransaction transaction;
             try {
-                transaction = mapper.toDomain(CompletedTransactionRecord.decode(record));
+                return CompletedTransactionRecord.project(record, mapper);
             } catch (InvalidTransactionEventException invalid) {
                 // Live consumption owns DLT publication and source offset acknowledgement.
                 return null;
             }
-            return new CandidateRecord(transaction.eventId(), transaction.eventTimestamp(),
-                    transaction.currencyCode(), transaction.amountMinorUnits(),
-                    CompletedTransactionRecord.admissionTime(record), record.partition(), record.offset());
         }
     }
 }

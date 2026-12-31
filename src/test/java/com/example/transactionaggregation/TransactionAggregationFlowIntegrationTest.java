@@ -1,6 +1,7 @@
 package com.example.transactionaggregation;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -35,6 +36,8 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import com.example.transactionaggregation.ingestion.CompletedTransactionHandler;
+import com.example.transactionaggregation.ingestion.ConflictingTransactionException;
 import com.example.transactionaggregation.persistence.redis.RedisMinuteBucketWriter;
 import com.example.transactionaggregation.persistence.redis.RedisRebuildCoordination;
 import com.example.transactionaggregation.persistence.redis.RedisMinuteBucketWriter.AppendResult;
@@ -132,6 +135,9 @@ class TransactionAggregationFlowIntegrationTest {
 
     @MockitoSpyBean
     private RedisMinuteBucketWriter writer;
+
+    @Autowired
+    private CompletedTransactionHandler handler;
 
     @LocalServerPort
     private int port;
@@ -626,6 +632,74 @@ class TransactionAggregationFlowIntegrationTest {
                 coordination.release(lease);
             }
         }
+    }
+
+    @Test
+    @Order(5)
+    void reassignedPartitionFencesDelayedOldInvocationsAfterLogicalMarkerExpiry() throws Exception {
+        String topic = "reassignment-" + UUID.randomUUID();
+        String group = "reassignment-" + UUID.randomUUID();
+        Instant recent = Instant.ofEpochMilli(Instant.now().toEpochMilli()).minusSeconds(60);
+        Instant old = recent.minus(Duration.ofHours(60));
+        String id = "reassigned-" + UUID.randomUUID();
+        try (Admin admin = Admin.create(Map.of(AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG,
+                kafka.getBootstrapServers()))) {
+            admin.createTopics(List.of(new NewTopic(topic, 1, (short) 1))).all().get(10, TimeUnit.SECONDS);
+            for (var record : List.of(
+                    new ProducerRecord<String, Object>(topic, 0, old.plusSeconds(1).toEpochMilli(), id,
+                            producerPayload(id, old.atOffset(ZoneOffset.UTC), "1")),
+                    new ProducerRecord<String, Object>(topic, 0, old.plusSeconds(2).toEpochMilli(), id,
+                            producerPayload(id, old.atOffset(ZoneOffset.UTC), "2")),
+                    new ProducerRecord<String, Object>(topic, 0, recent.plusSeconds(1).toEpochMilli(), id,
+                            producerPayload(id, recent.atOffset(ZoneOffset.UTC), "3")))) {
+                deadLetterKafkaTemplate.send(record).get(10, TimeUnit.SECONDS);
+            }
+
+            Map<String, Object> config = Map.of(
+                    ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, kafka.getBootstrapServers(),
+                    ConsumerConfig.GROUP_ID_CONFIG, group,
+                    ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "earliest",
+                    ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, false,
+                    ConsumerConfig.MAX_POLL_RECORDS_CONFIG, 1,
+                    ConsumerConfig.MAX_POLL_INTERVAL_MS_CONFIG, 3000,
+                    ConsumerConfig.SESSION_TIMEOUT_MS_CONFIG, 10000,
+                    ConsumerConfig.HEARTBEAT_INTERVAL_MS_CONFIG, 1000);
+            try (var oldConsumer = new KafkaConsumer<>(config, new StringDeserializer(), new ByteArrayDeserializer());
+                 var newConsumer = new KafkaConsumer<>(config, new StringDeserializer(), new ByteArrayDeserializer())) {
+                oldConsumer.subscribe(List.of(topic));
+                var delayed = nextRecord(oldConsumer);
+                assertThat(delayed.offset()).isZero();
+
+                // The old consumer stops polling while its invocation is delayed. Kafka removes it
+                // after max.poll.interval.ms and the new group member gets the uncommitted record.
+                newConsumer.subscribe(List.of(topic));
+                var first = nextRecord(newConsumer);
+                assertThat(first.offset()).isEqualTo(delayed.offset());
+                handler.handle(first);
+                newConsumer.commitSync();
+                var conflict = nextRecord(newConsumer);
+                assertThat(conflict.offset()).isEqualTo(1);
+                assertThatThrownBy(() -> handler.handle(conflict)).isInstanceOf(ConflictingTransactionException.class);
+                newConsumer.commitSync();
+                var reused = nextRecord(newConsumer);
+                assertThat(reused.offset()).isEqualTo(2);
+                handler.handle(reused);
+                newConsumer.commitSync();
+
+                handler.handle(delayed);
+                assertThatThrownBy(() -> handler.handle(conflict)).isInstanceOf(ConflictingTransactionException.class);
+                assertEqualsTotal("USD", "3");
+            }
+        }
+    }
+
+    private ConsumerRecord<String, byte[]> nextRecord(KafkaConsumer<String, byte[]> consumer) {
+        long deadline = System.nanoTime() + Duration.ofSeconds(25).toNanos();
+        while (System.nanoTime() < deadline) {
+            var records = consumer.poll(Duration.ofMillis(250));
+            if (!records.isEmpty()) return records.iterator().next();
+        }
+        throw new AssertionError("Kafka consumer did not receive reassigned record");
     }
 
     @Test

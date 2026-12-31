@@ -1,9 +1,9 @@
 package com.example.transactionaggregation.ingestion;
 
-import java.time.Instant;
+import org.apache.kafka.clients.consumer.ConsumerRecord;
 
 /** Application boundary implemented by the transaction-processing slice. */
 public interface CompletedTransactionHandler {
 
-    void handle(CompletedTransactionEvent event, Instant admissionTime, int partition, long offset);
+    void handle(ConsumerRecord<?, byte[]> record);
 }

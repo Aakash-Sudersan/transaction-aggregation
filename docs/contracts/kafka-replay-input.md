@@ -20,11 +20,19 @@ Inject `CompletedTransactionReplayInput` and call `open(Duration timeout)` withi
 
 - `beginningOffsets()` and `endOffsets()` return immutable per-partition maps of the initial retained starts and current captured exclusive ends. The snapshots are per-partition broker observations, not a single transactionally consistent global instant.
 - Call `readBatch()` until `isComplete()` is true. Each batch contains at most 500 Kafka `ConsumerRecord<byte[], byte[]>` values, preserving raw key and value bytes (including nulls), headers, topic, partition, offset, Kafka timestamp and timestamp type. Records maintain order within each partition. Offset gaps, including transaction control records, are permitted. An empty batch can mean temporary lack of progress; completion depends on consumer positions reaching the captured ends.
-- The caller must successfully project each returned batch before reading more or treating the boundary as applied. Once drained, call `recaptureEndOffsets()` to capture a later boundary and resume at the previous ends, including partitions that were initially empty. Records beyond a boundary remain available for catch-up. Repeat as orchestration requires. Call `verifyBoundary()` after draining the final boundary to recheck topology and retained offsets without moving it. The cursor reaching a boundary does not establish live readiness or an atomic handoff.
+- The caller must successfully project each returned batch before reading more or treating the boundary as applied. Once drained, call `recaptureEndOffsets()` to capture a later boundary and resume at the previous ends, including partitions that were initially empty. Records beyond a boundary remain available for catch-up. Repeat until a recapture observes the same ends as the drained boundary. The optional `verifyBoundary()` method rechecks topology and retained offsets without moving the captured ends. The cursor reaching a boundary does not establish live readiness or an atomic handoff.
 - The cursor checks unread log starts before polling and checks retained ranges on recapture. Detected deleted ranges, offset-out-of-range failures, metadata failures, or other read failures must abort the candidate; start a fresh cursor and candidate if recovery is retried. The completed topic must remain the same log with stable partition topology throughout recovery and handoff. A detected partition-set change requires restarting. Operator/orchestrator must prevent partition changes, topic recreation, truncation, and destructive retention changes during recovery; cached consumer metadata is not a topology fence.
 - The timeout supplied at open bounds individual blocking Kafka calls (metadata, offsets, poll, position lookup and close), not total recovery time. The caller owns an overall deadline, progress checks, cancellation and closure. Cursors are single-threaded. Keep only the current batch; Kafka fetch buffers also require memory, governed by configured fetch limits and broker maximum record-batch sizes. Kafka can return a first oversized record batch to make progress.
 
-## Admission and recovery policy
+## Provisional admission and recovery policy
+
+The following describes the current Issue 04.4 implementation pending approval of the
+producer timestamp source, timestamp precision, migration, event-ID routing and retained
+history correctness rules. Historical service-clock admission decisions cannot be recovered
+exactly from the existing completed-event log. A contract-preserving recovery design would
+durably record the original admission timestamp, decision and authoritative ordering before
+acknowledging source offsets, then replay accepted outcomes and valid marker state. Existing
+history would still require an approved migration or rebaseline.
 
 The durable admission time is the Kafka record timestamp, at millisecond precision. Both live
 ingestion and replay validate the payload and admit event timestamps in
@@ -53,8 +61,8 @@ The serving marker retains its existing 48-hour event-time expiry and the bucket
 affect admission decisions only.
 
 Recovery establishes a new baseline from the available retained log. If a partition's log start
-is nonzero, the first available record must carry an admission timestamp at least 72 hours
-before recovery begins (24-hour aggregate window plus 48-hour deduplication history); an empty
+is nonzero, the first available timestamp-bearing record must carry an admission timestamp at least 72 hours
+and one minute before recovery begins (24-hour aggregate window, minute buffer and 48-hour deduplication history); an empty
 truncated partition or a more recent start blocks promotion. A new partition beginning at offset
 zero is sufficient evidence of its full history. This check is conservative and requires
 trusted Kafka admission times. It cannot prove complete history or detect a conflict dependency
@@ -68,13 +76,17 @@ or deleted range or Kafka fails. The application cannot recover missing source r
 
 On an ingestion-enabled instance with `KAFKA_REBUILD_ENABLED=true` (default), a scheduled recovery
 attempt atomically acquires an unavailable generation if no other owner holds a live lease.
-Acquisition fences live writes. The owner scans the initial captured boundary and drains a
-recaptured boundary before promotion. It renews a 30-second lease every five seconds while
+Acquisition fences live writes. The owner drains the initial captured boundary, repeatedly recaptures and drains newly observed
+ends, and requires a broker observation equal to the just-drained boundary before promotion.
+Continually advancing boundaries keep readiness unavailable until a stable observation or the
+attempt deadline. It renews a 30-second lease every five seconds while
 progressing and checks a ten-minute monotonic deadline between bounded Kafka operations and
 each record. Projection submits at most 500 ordered Lua invocations in a Redis pipeline and
 validates every result before reading another Kafka batch. Each invocation independently checks
 lease ownership. Any missing, rejected or uncertain batch result discards the candidate. A
-blocking operation can extend the check interval by its configured timeout.
+blocking operation can extend the check interval by its configured timeout. Redis also records
+an absolute ten-minute attempt deadline at acquisition and caps renewal and promotion to it,
+under the documented primary-clock assumption.
 Any unsuccessful attempt abandons its candidate; the next attempt uses a fresh generation.
 The HTTP endpoint returns 503 until promotion.
 
@@ -85,9 +97,13 @@ are recorded by offset so the live error handler still publishes the DLT if the 
 uncommitted. Malformed records are decoded by the live listener and follow its usual DLT
 contract; replay never publishes a DLT or commits live offsets. Valid records at or above the
 boundary use normal atomic generation-fenced projection. Records produced during recovery
-are covered by the recaptured boundary or the resumed consumer. The offset coverage is retained
-for seven days from promotion and conflict outcomes for eight days from replay. An operator
-rewinding the group beyond these recovery metadata lifetimes can change historical DLT outcomes.
+are covered by the recaptured boundary or the resumed consumer. The offset state retains the replay boundary, live applied offset per partition and conflict
+outcomes for the entire serving generation, until a new lease acquisition resets it atomically.
+A delayed invocation at an already applied offset returns the original conflict outcome or a
+non-mutating duplicate result. This assumes ordered consumption of each assigned partition.
+The persistent conflict fields grow with the number of conflicting records in a serving generation.
+Missing or inconsistent offset metadata blocks ready reads and writes. Deployments with older
+ready control records require explicit invalidation and rebuilding before using the new fencing.
 
 A full retained scan can read approximately seven million records at the target average of
 one million events per day. The ten-minute target requires measured end-to-end recovery capacity

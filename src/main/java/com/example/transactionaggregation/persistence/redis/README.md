@@ -57,9 +57,12 @@ An identical event ID in distinct generations has independent deduplication and 
 checks. A fresh generation therefore starts empty and can receive a replay without modifying
 the legacy aggregate. All three key types use the existing expiry rules in every generation.
 The record-aware writer also stores `history:<event-id>` with logical marker expiry, partition
-and fingerprint for seven days, supporting historical conflict evaluation. Replay coverage is
-stored in a generation-specific `replay-boundary` hash for seven days and per-partition
-`replay-conflicts:<partition>` hashes for eight days. These keys share the generation prefix.
+and fingerprint for seven days, supporting historical conflict evaluation. The persistent `transaction:aggregate:v1:offset-state` hash contains the current generation,
+absolute rebuild deadline, covered replay offsets, per-partition applied live offsets, and conflict outcomes keyed by
+partition and offset. Acquisition atomically resets the hash for the new generation. Writes
+check its generation and save the applied offset and outcome in the projection script; only
+conflicts require an individual outcome field. The hash remains available for the whole serving
+generation.
 There are no permanent per-generation data keys in this layout. Allocate unique, never-reused IDs
 for future rebuild attempts and budget for overlapping generations until retained keys expire.
 
@@ -109,6 +112,7 @@ owner or expiry. A corrupt record or Redis error fails the operation.
   acquisition when a generation is ready or another owner has a live lease.
 - `renew(lease, ttl)` renews from Redis time only if that exact candidate/token pair still owns a
   live lease. TTL is bounded to 1 ms through 10 minutes, with sub-millisecond fractions rounded down.
+  Renewal cannot extend the absolute ten-minute server-time recovery deadline set at acquisition.
 - `release(lease)` abandons the candidate and consumes its live lease. Expiry and release both leave
   the aggregate unavailable. Takeover always acquires a fresh generation.
 - `markReady(lease)` consumes a live lease and records its candidate as ready in one transition.
@@ -120,8 +124,8 @@ owner or expiry. A corrupt record or Redis error fails the operation.
   caller uncertain whether a transition committed; inspection can resolve the current state.
 
 `redis/rebuild-control.lua` reads and validates the control record, obtains Redis server time,
-then performs one control `SET` on a successful transition. Promotion also writes the
-per-partition replay coverage in that same script. Candidate writers evaluate the
+then performs one control `SET` on a successful transition. Acquisition resets the offset
+state and promotion records the per-partition replay coverage in that same script. Candidate writers evaluate the
 same ownership predicate within their bucket/marker mutation script, using the control key as a
 script key: the record must be rebuilding, the stored generation and token must equal the
 candidate and owner supplied by the caller, and expiry must be strictly greater than Redis time.

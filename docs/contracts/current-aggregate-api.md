@@ -9,6 +9,8 @@ The endpoint is public and does not require authentication. Clients can call it 
 
 ## Response
 
+Issue 04.4 currently uses a provisional Kafka admission-time policy pending product approval. See the [replay contract](kafka-replay-input.md) for the migration and accuracy limitations.
+
 The API returns `200 OK` with an empty `totals` map and a null `last_updated_utc` when the Redis read succeeds and no stored transactions qualify. A missing or rebuilding Redis generation returns 503 even when Redis is reachable.
 If Redis cannot serve the aggregate, the API returns `503 Service Unavailable` with a machine-readable `redis_unavailable` code. The endpoint stays unavailable until Kafka recovery promotes a ready generation. Issue 05 tracks pipeline freshness checks.
 

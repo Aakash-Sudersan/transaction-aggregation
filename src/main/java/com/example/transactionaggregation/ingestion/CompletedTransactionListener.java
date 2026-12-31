@@ -16,7 +16,6 @@ public class CompletedTransactionListener {
 
     @KafkaListener(topics = "${app.kafka.completed-topic}")
     public void onMessage(ConsumerRecord<String, byte[]> record) {
-        handler.handle(CompletedTransactionRecord.decode(record), CompletedTransactionRecord.admissionTime(record),
-                record.partition(), record.offset());
+        handler.handle(record);
     }
 }

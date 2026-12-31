@@ -2,6 +2,7 @@ package com.example.transactionaggregation.domain;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.math.RoundingMode;
 import java.time.Instant;
 import java.util.Currency;
 
@@ -30,6 +31,9 @@ public record CompletedTransaction(
         if (amount == null || amount.signum() <= 0) {
             throw new InvalidTransactionEventException("Transaction amount must be positive");
         }
+        if (amount.scale() < 0) {
+            throw new InvalidTransactionEventException("Transaction amount must be a plain decimal string");
+        }
         int fractionDigits = currency.getDefaultFractionDigits();
         if (fractionDigits < 0) {
             throw new InvalidTransactionEventException("Currency has no defined minor-unit precision");
@@ -42,6 +46,10 @@ public record CompletedTransaction(
     /** Returns the exact amount in the transaction currency's minor units. */
     public BigInteger amountMinorUnits() {
         int fractionDigits = Currency.getInstance(currencyCode).getDefaultFractionDigits();
-        return amount.movePointRight(fractionDigits).toBigIntegerExact();
+        try {
+            return amount.setScale(fractionDigits, RoundingMode.UNNECESSARY).unscaledValue();
+        } catch (ArithmeticException exception) {
+            throw new InvalidTransactionEventException("Transaction amount cannot be converted to exact minor units", exception);
+        }
     }
 }

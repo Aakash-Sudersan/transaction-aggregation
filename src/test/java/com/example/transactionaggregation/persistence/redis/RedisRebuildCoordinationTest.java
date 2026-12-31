@@ -117,7 +117,7 @@ class RedisRebuildCoordinationTest {
         assertThat(first.release(expired)).isFalse();
         assertThat(first.markReady(expired)).isFalse();
         assertThat(first.markReady(expired, Map.of(0, 12L))).isFalse();
-        assertThat(redis.hasKey(expired.candidate().keyPrefix() + "replay-boundary")).isFalse();
+        assertThat(redis.opsForHash().hasKey(RedisRebuildCoordination.OFFSET_STATE_KEY, "0")).isFalse();
         var newOwner = second.tryAcquire(TTL).orElseThrow();
         assertThat(newOwner.candidate()).isNotEqualTo(expired.candidate());
         assertThat(newOwner.token()).isNotEqualTo(expired.token());
@@ -276,6 +276,60 @@ class RedisRebuildCoordinationTest {
                 .isInstanceOf(RedisWriteFailedException.class);
         assertThat(second.inspect().status()).isEqualTo(REBUILDING);
         assertThat(second.release(candidate)).isTrue();
+    }
+
+    @Test
+    void renewalAndPromotionCannotExtendBeyondAbsoluteAttemptDeadline() {
+        var lease = first.tryAcquireUnavailable(TTL).orElseThrow();
+        long deadline = first.inspect().expiresAt().minusSeconds(25).toEpochMilli();
+        // Accelerate the server-side deadline for this fixture while leaving the original
+        // lease live, then verify renewal is capped to the remaining attempt budget.
+        redis.opsForHash().put(RedisRebuildCoordination.OFFSET_STATE_KEY, "deadline", Long.toString(deadline));
+        assertThat(first.renew(lease, TTL)).isTrue();
+        assertThat(first.inspect().expiresAt()).isEqualTo(Instant.ofEpochMilli(deadline));
+        redis.opsForHash().put(RedisRebuildCoordination.OFFSET_STATE_KEY, "deadline", "1");
+        Instant now = Instant.now();
+        var writer = new RedisMinuteBucketWriter(redis);
+        assertThatThrownBy(() -> writer.appendCandidate(lease, "past-deadline", now.minusSeconds(1), "USD",
+                BigInteger.ONE, now)).isInstanceOf(RedisWriteFailedException.class);
+        assertThat(first.markReady(lease, Map.of(0, 0L))).isFalse();
+        assertThat(first.renew(lease, TTL)).isFalse();
+        assertThat(second.tryAcquireUnavailable(TTL)).isPresent();
+    }
+
+    @Test
+    void missingOffsetStateFailsClosedForReadyGeneration() {
+        var lease = first.tryAcquire(TTL).orElseThrow();
+        assertThat(first.markReady(lease, Map.of(0, 0L))).isTrue();
+        redis.delete(RedisRebuildCoordination.OFFSET_STATE_KEY);
+        assertThatThrownBy(first::inspect).isInstanceOf(DataAccessException.class);
+        var writer = new RedisMinuteBucketWriter(redis);
+        Instant now = Instant.now();
+        assertThatThrownBy(() -> writer.appendActive("lost-offset", now.minusSeconds(1), "USD",
+                BigInteger.ONE, now, 0, 0L)).isInstanceOf(RedisWriteFailedException.class);
+    }
+
+    @Test
+    void appliedOffsetsFenceDelayedInvocationsFromAnEarlierAssignmentAfterIdReuse() {
+        var lease = first.tryAcquire(TTL).orElseThrow();
+        assertThat(first.markReady(lease, Map.of(0, 0L))).isTrue();
+        var oldConsumer = new RedisMinuteBucketWriter(redis);
+        var newConsumer = new RedisMinuteBucketWriter(new StringRedisTemplate(secondConnection));
+        Instant recent = Instant.ofEpochMilli(Instant.now().toEpochMilli()).minusSeconds(60);
+        Instant old = recent.minus(Duration.ofHours(60));
+        assertThat(newConsumer.appendActive("reused", old, "USD", BigInteger.ONE, old.plusSeconds(1), 0, 10L))
+                .isEqualTo(RedisMinuteBucketWriter.AppendResult.INSERTED);
+        assertThat(newConsumer.appendActive("reused", old, "USD", BigInteger.TWO, old.plusSeconds(2), 0, 11L))
+                .isEqualTo(RedisMinuteBucketWriter.AppendResult.CONFLICT);
+        assertThat(newConsumer.appendActive("reused", recent, "USD", BigInteger.TEN, recent.plusSeconds(1), 0, 12L))
+                .isEqualTo(RedisMinuteBucketWriter.AppendResult.INSERTED);
+        assertThat(oldConsumer.appendActive("reused", old, "USD", BigInteger.ONE, old.plusSeconds(1), 0, 10L))
+                .isEqualTo(RedisMinuteBucketWriter.AppendResult.DUPLICATE);
+        assertThat(oldConsumer.appendActive("reused", old, "USD", BigInteger.TWO, old.plusSeconds(2), 0, 11L))
+                .isEqualTo(RedisMinuteBucketWriter.AppendResult.CONFLICT);
+        assertThat(redis.getExpire(RedisRebuildCoordination.OFFSET_STATE_KEY)).isEqualTo(-1);
+        assertThat(newConsumer.appendActive("reused", recent, "USD", BigInteger.TEN, recent.plusSeconds(1), 0, 12L))
+                .isEqualTo(RedisMinuteBucketWriter.AppendResult.DUPLICATE);
     }
 
     @Test

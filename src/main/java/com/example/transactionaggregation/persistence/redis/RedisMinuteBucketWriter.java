@@ -144,14 +144,16 @@ public final class RedisMinuteBucketWriter {
                 return null;
             }
             // Even ignored valid records require current authority before the listener can acknowledge.
-            return new ScriptInvocation(Collections.nCopies(4, RedisRebuildCoordination.CONTROL_KEY),
+            List<String> keys = new ArrayList<>(Collections.nCopies(4, RedisRebuildCoordination.CONTROL_KEY));
+            keys.add(RedisRebuildCoordination.OFFSET_STATE_KEY);
+            return new ScriptInvocation(keys,
                     "", "", "", "", "", "", "", role, namespace.generation(), token, "true");
         }
 
         String partitionText = Integer.toString(partition);
         String recordPosition = String.format(Locale.ROOT, "%019d", recordOffset);
         if (ignored) {
-            List<String> keys = recordKeys(namespace, eventId, partitionText,
+            List<String> keys = recordKeys(namespace, eventId,
                     new ArrayList<>(Collections.nCopies(3, RedisRebuildCoordination.CONTROL_KEY)));
             return new ScriptInvocation(keys, "", "", "", "", "", "", "", role, namespace.generation(), token, "true",
                     partitionText, recordPosition, Long.toString(ingestedAt.toEpochMilli()));
@@ -165,9 +167,10 @@ public final class RedisMinuteBucketWriter {
         List<String> keys = new ArrayList<>(List.of(RedisMinuteBucket.summaryKey(namespace, minute),
                 RedisMinuteBucket.prefixKey(namespace, minute), RedisMinuteBucket.markerKey(namespace, eventId)));
         if (partition >= 0) {
-            keys = recordKeys(namespace, eventId, partitionText, keys);
+            keys = recordKeys(namespace, eventId, keys);
         } else if (!role.equals("storage")) {
             keys.add(RedisRebuildCoordination.CONTROL_KEY);
+            keys.add(RedisRebuildCoordination.OFFSET_STATE_KEY);
         }
         return new ScriptInvocation(keys,
                 currencyCode, amount, RedisMinuteBucket.encodeTimestamp(ingestedAt),
@@ -176,12 +179,11 @@ public final class RedisMinuteBucketWriter {
                 partitionText, recordPosition, Long.toString(ingestedAt.toEpochMilli()));
     }
 
-    private List<String> recordKeys(RedisAggregateNamespace namespace, String eventId, String partition,
+    private List<String> recordKeys(RedisAggregateNamespace namespace, String eventId,
                                     List<String> keys) {
         keys.add(RedisRebuildCoordination.CONTROL_KEY);
         keys.add(namespace.keyPrefix() + "history:" + eventId);
-        keys.add(namespace.keyPrefix() + "replay-boundary");
-        keys.add(namespace.keyPrefix() + "replay-conflicts:" + partition);
+        keys.add(RedisRebuildCoordination.OFFSET_STATE_KEY);
         return keys;
     }
 
