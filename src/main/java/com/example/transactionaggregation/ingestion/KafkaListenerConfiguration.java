@@ -5,6 +5,7 @@ import java.util.Map;
 
 import com.example.transactionaggregation.domain.InvalidTransactionEventException;
 import com.example.transactionaggregation.persistence.redis.RedisWriteFailedException;
+import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.serialization.ByteArraySerializer;
 import org.apache.kafka.common.serialization.Serializer;
@@ -16,6 +17,7 @@ import org.springframework.kafka.core.DefaultKafkaProducerFactory;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.core.ProducerFactory;
 import org.springframework.kafka.config.ConcurrentKafkaListenerContainerFactory;
+import org.springframework.kafka.listener.ConsumerAwareRecordRecoverer;
 import org.springframework.kafka.listener.DeadLetterPublishingRecoverer;
 import org.springframework.kafka.listener.DefaultErrorHandler;
 import org.springframework.kafka.support.serializer.DelegatingByTypeSerializer;
@@ -32,7 +34,8 @@ public class KafkaListenerConfiguration {
         valueSerializers.put(Object.class, new JacksonJsonSerializer<>());
         Serializer<Object> valueSerializer = new DelegatingByTypeSerializer(valueSerializers, true);
         Map<String, Object> producerProperties = new HashMap<>();
-        producerProperties.put("bootstrap.servers", kafkaProperties.getBootstrapServers());
+        producerProperties.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, kafkaProperties.getBootstrapServers());
+        producerProperties.put(ProducerConfig.ACKS_CONFIG, "all");
         return new DefaultKafkaProducerFactory<>(producerProperties, new StringSerializer(), valueSerializer);
     }
 
@@ -46,7 +49,24 @@ public class KafkaListenerConfiguration {
         DeadLetterPublishingRecoverer recoverer = new DeadLetterPublishingRecoverer(
                 deadLetterKafkaTemplate,
                 (record, exception) -> new TopicPartition(record.topic() + ".DLT", -1));
-        DefaultErrorHandler errorHandler = new DefaultErrorHandler(recoverer, new FixedBackOff(1_000L, 3L));
+        recoverer.setFailIfSendResultIsError(true);
+        ConsumerAwareRecordRecoverer confirmedRecovery = (record, consumer, exception) -> {
+            try {
+                recoverer.accept(record, consumer, exception);
+            } catch (RuntimeException publicationFailure) {
+                // Non-retryable listener exceptions go directly to recovery, so a failed
+                // publication needs its own backoff before the error handler seeks back.
+                try {
+                    Thread.sleep(1_000L);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+                throw publicationFailure;
+            }
+        };
+        DefaultErrorHandler errorHandler = new DefaultErrorHandler(confirmedRecovery, new FixedBackOff(1_000L, 3L));
+        // Recovery failure must never exhaust into a source offset commit.
+        errorHandler.setMaxRecoveryFailures(Integer.MAX_VALUE);
         errorHandler.addRetryableExceptions(RedisWriteFailedException.class);
         errorHandler.setBackOffFunction((record, exception) -> isRedisWriteFailure(exception)
                 ? new FixedBackOff(1_000L, FixedBackOff.UNLIMITED_ATTEMPTS)

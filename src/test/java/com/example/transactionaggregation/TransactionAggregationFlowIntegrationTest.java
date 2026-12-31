@@ -37,12 +37,18 @@ import com.example.transactionaggregation.persistence.redis.RedisMinuteBucketWri
 import com.example.transactionaggregation.persistence.redis.RedisWriteFailedException;
 import org.apache.kafka.clients.admin.Admin;
 import org.apache.kafka.clients.admin.AdminClientConfig;
+import org.apache.kafka.clients.admin.AlterConfigOp;
+import org.apache.kafka.clients.admin.ConfigEntry;
 import org.apache.kafka.clients.admin.NewTopic;
 import org.apache.kafka.clients.admin.OffsetSpec;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
+import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.clients.producer.RecordMetadata;
+import org.apache.kafka.common.config.ConfigResource;
+import org.apache.kafka.common.config.TopicConfig;
+import org.apache.kafka.common.errors.RecordTooLargeException;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.serialization.ByteArrayDeserializer;
 import org.apache.kafka.common.serialization.StringDeserializer;
@@ -64,6 +70,8 @@ import org.springframework.http.HttpStatus;
 import org.springframework.kafka.config.ConcurrentKafkaListenerContainerFactory;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.support.KafkaHeaders;
+import org.springframework.kafka.support.LoggingProducerListener;
+import org.springframework.kafka.support.ProducerListener;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
@@ -295,6 +303,90 @@ class TransactionAggregationFlowIntegrationTest {
             ambiguousDeliveries.clear();
             // Spring resets the writer spy after the test, including when an assertion fails.
         }
+    }
+
+    @Test
+    @Order(3)
+    void retriesRejectedDeadLetterPublicationBeforeCommittingAndProcessingLaterRecords() throws Exception {
+        String key = "dlt-retry-" + UUID.randomUUID();
+        String followUpId = key + "-follow-up";
+        OffsetDateTime eventTimestamp = Instant.now().minusSeconds(5).atOffset(ZoneOffset.UTC);
+        byte[] malformedPayload = ("{not-json " + "x".repeat(4_096)).getBytes(StandardCharsets.UTF_8);
+        ConcurrentLinkedQueue<Long> brokerRejections = new ConcurrentLinkedQueue<>();
+
+        try (Admin admin = Admin.create(Map.of(AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG,
+                kafka.getBootstrapServers()))) {
+            ensureDeadLetterTopic(admin);
+            TopicPartition deadLetterPartition = new TopicPartition(DEAD_LETTER_TOPIC, 0);
+            long deadLetterEnd = endOffset(admin, deadLetterPartition);
+            RecordMetadata baseline = publishRawPayload(key, producerPayload(key, eventTimestamp, "12.34"));
+            awaitCommitted(admin, baseline);
+            TopicPartition sourcePartition = new TopicPartition(baseline.topic(), baseline.partition());
+            long baselineOffset = baseline.offset() + 1;
+            assertEqualsTotal("USD", "12.34");
+            JsonNode original = JSON.readTree(readAggregate());
+
+            deadLetterKafkaTemplate.setProducerListener(new ProducerListener<>() {
+                @Override
+                public void onError(ProducerRecord<String, Object> record, RecordMetadata metadata,
+                        Exception exception) {
+                    if (DEAD_LETTER_TOPIC.equals(record.topic()) && key.equals(record.key())
+                            && exception instanceof RecordTooLargeException) {
+                        brokerRejections.add(System.nanoTime());
+                    }
+                }
+            });
+            ConfigResource topic = new ConfigResource(ConfigResource.Type.TOPIC, DEAD_LETTER_TOPIC);
+            RecordMetadata failed = null;
+            RecordMetadata followUp = null;
+            try {
+                // The source accepts this payload; the DLT broker rejects its record batch.
+                changeDeadLetterSizeLimit(admin, topic, "1000", AlterConfigOp.OpType.SET);
+                failed = publishRawPayload(key, malformedPayload);
+                followUp = publishRawPayload(key, producerPayload(followUpId, eventTimestamp, "0.66"));
+                assertThat(failed.partition()).isEqualTo(baseline.partition());
+                assertThat(failed.offset()).isEqualTo(baselineOffset);
+                assertThat(followUp.partition()).isEqualTo(baseline.partition());
+                assertThat(followUp.offset()).isEqualTo(failed.offset() + 1);
+                await().atMost(Duration.ofSeconds(15)).until(() -> !brokerRejections.isEmpty());
+                await().during(Duration.ofSeconds(6)).atMost(Duration.ofSeconds(12))
+                        .pollInterval(Duration.ofMillis(250)).untilAsserted(() -> {
+                            assertThat(committedOffset(admin, sourcePartition)).isEqualTo(baselineOffset);
+                            assertThat(endOffset(admin, deadLetterPartition)).isEqualTo(deadLetterEnd);
+                            assertThat(markerExists(followUpId)).isFalse();
+                            JsonNode unchanged = JSON.readTree(readAggregate());
+                            assertThat(unchanged.path("totals")).isEqualTo(original.path("totals"));
+                            assertThat(unchanged.path("last_updated_utc")).isEqualTo(original.path("last_updated_utc"));
+                        });
+                List<Long> observedRejections = List.copyOf(brokerRejections);
+                assertThat(observedRejections).hasSizeGreaterThan(4);
+                for (int i = 1; i < observedRejections.size(); i++) {
+                    assertThat(observedRejections.get(i) - observedRejections.get(i - 1))
+                            .isGreaterThanOrEqualTo(Duration.ofMillis(750).toNanos());
+                }
+            } finally {
+                deadLetterKafkaTemplate.setProducerListener(new LoggingProducerListener<>());
+                changeDeadLetterSizeLimit(admin, topic, null, AlterConfigOp.OpType.DELETE);
+                // Drain any published records before another test clears Redis.
+                if (followUp != null) {
+                    awaitCommitted(admin, followUp);
+                } else if (failed != null) {
+                    awaitCommitted(admin, failed);
+                }
+            }
+
+            assertDeadLetter(key, failed, malformedPayload, "Cannot decode transaction event JSON");
+            assertThat(endOffset(admin, deadLetterPartition)).isEqualTo(deadLetterEnd + 1);
+            assertThat(markerExists(followUpId)).isTrue();
+            assertEqualsTotal("USD", "13");
+        }
+    }
+
+    private static void changeDeadLetterSizeLimit(Admin admin, ConfigResource topic, String limit,
+            AlterConfigOp.OpType operation) throws Exception {
+        admin.incrementalAlterConfigs(Map.of(topic, List.of(new AlterConfigOp(
+                new ConfigEntry(TopicConfig.MAX_MESSAGE_BYTES_CONFIG, limit), operation))))
+                .all().get(10, TimeUnit.SECONDS);
     }
 
     private record ObservedAppend(AppendResult result, Instant ingestedAt) {}
