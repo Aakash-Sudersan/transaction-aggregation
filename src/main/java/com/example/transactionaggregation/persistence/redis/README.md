@@ -26,8 +26,9 @@ timestamp, currency, and integer minor units against its event marker. A matchin
 `INSERTED`. Duplicate and conflicting deliveries leave totals, ingestion times, and expiry
 unchanged. The marker and bucket changes run in one Redis script. Before the first mutation,
 the script validates the expiry arguments, checks key types via its reads, and checks the ACL
-for every write using the exact command and arguments. Redis failures propagate to the existing
-Kafka error handler.
+for every write using the exact command and arguments. Redis write failures and unconfirmed write results propagate as `RedisWriteFailedException`.
+The Kafka error handler retries these failures with a one-second fixed backoff and no retry
+limit, leaving the failed source record uncommitted.
 
 For the UTC epoch minute `m` containing the event timestamp, the script uses these keys.
 

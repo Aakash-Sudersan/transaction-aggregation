@@ -17,14 +17,22 @@ import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
 import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
 import java.util.Properties;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Predicate;
 
+import org.apache.kafka.clients.admin.Admin;
+import org.apache.kafka.clients.admin.AdminClientConfig;
+import org.apache.kafka.clients.admin.NewTopic;
+import org.apache.kafka.clients.admin.OffsetSpec;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
+import org.apache.kafka.clients.producer.RecordMetadata;
+import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.serialization.ByteArrayDeserializer;
 import org.apache.kafka.common.serialization.StringDeserializer;
 import org.junit.jupiter.api.BeforeEach;
@@ -103,6 +111,91 @@ class TransactionAggregationFlowIntegrationTest {
             connection.serverCommands().flushDb();
             return null;
         });
+    }
+
+    @Test
+    @Order(1)
+    void retriesRedisWriteDenialWithoutCommittingOrDeadLetteringTheRecord() throws Exception {
+        String key = "redis-retry-" + UUID.randomUUID();
+        String failedId = key + "-failed";
+        OffsetDateTime eventTimestamp = Instant.now().minusSeconds(5).atOffset(ZoneOffset.UTC);
+        try (Admin admin = Admin.create(Map.of(AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG,
+                kafka.getBootstrapServers()))) {
+            admin.createTopics(List.of(new NewTopic(DEAD_LETTER_TOPIC, 1, (short) 1)))
+                    .all().get(10, TimeUnit.SECONDS);
+            TopicPartition deadLetterPartition = new TopicPartition(DEAD_LETTER_TOPIC, 0);
+            long deadLetterEnd = endOffset(admin, deadLetterPartition);
+            RecordMetadata baseline = publishRawPayload(key, producerPayload(key, eventTimestamp, "12.34"));
+            TopicPartition sourcePartition = new TopicPartition(baseline.topic(), baseline.partition());
+            long baselineOffset = baseline.offset() + 1;
+            await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> {
+                assertThat(committedOffset(admin, sourcePartition)).isEqualTo(baselineOffset);
+                assertEqualsTotal("USD", "12.34");
+            });
+            JsonNode original = JSON.readTree(readAggregate());
+            long deniedBefore = deniedWriteCount();
+
+            setMarkerWritePermission("-set");
+            RecordMetadata failed;
+            try {
+                failed = publishRawPayload(key, producerPayload(failedId, eventTimestamp, "0.66"));
+                assertThat(failed.partition()).isEqualTo(baseline.partition());
+                assertThat(failed.offset()).isEqualTo(baselineOffset);
+                await().atMost(Duration.ofSeconds(15)).until(() -> deniedWriteCount() > deniedBefore);
+                // Start the observation after Redis has actually rejected the record.
+                await().during(Duration.ofSeconds(6)).atMost(Duration.ofSeconds(12))
+                        .pollInterval(Duration.ofMillis(250)).untilAsserted(() -> {
+                            assertThat(committedOffset(admin, sourcePartition)).isEqualTo(baselineOffset);
+                            assertThat(endOffset(admin, deadLetterPartition)).isEqualTo(deadLetterEnd);
+                            assertThat(markerExists(failedId)).isFalse();
+                            JsonNode unchanged = JSON.readTree(readAggregate());
+                            assertThat(unchanged.path("totals")).isEqualTo(original.path("totals"));
+                            assertThat(unchanged.path("last_updated_utc")).isEqualTo(original.path("last_updated_utc"));
+                        });
+                assertThat(deniedWriteCount() - deniedBefore).isGreaterThan(4);
+            } finally {
+                setMarkerWritePermission("+set");
+            }
+
+            await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> {
+                assertThat(committedOffset(admin, sourcePartition)).isEqualTo(failed.offset() + 1);
+                assertThat(markerExists(failedId)).isTrue();
+                assertEqualsTotal("USD", "13");
+                assertThat(endOffset(admin, deadLetterPartition)).isEqualTo(deadLetterEnd);
+            });
+
+            String followUp = key + "-follow-up";
+            RecordMetadata next = publishRawPayload(key, producerPayload(followUp, eventTimestamp, "1.01"));
+            await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> {
+                assertThat(committedOffset(admin, sourcePartition)).isEqualTo(next.offset() + 1);
+                assertEqualsTotal("USD", "14.01");
+                assertThat(endOffset(admin, deadLetterPartition)).isEqualTo(deadLetterEnd);
+            });
+        }
+    }
+
+    private static long committedOffset(Admin admin, TopicPartition partition) throws Exception {
+        var offsets = admin.listConsumerGroupOffsets(GROUP_ID).partitionsToOffsetAndMetadata()
+                .get(5, TimeUnit.SECONDS);
+        assertThat(offsets).containsKey(partition);
+        return offsets.get(partition).offset();
+    }
+
+    private static long endOffset(Admin admin, TopicPartition partition) throws Exception {
+        return admin.listOffsets(Map.of(partition, OffsetSpec.latest())).partitionResult(partition)
+                .get(5, TimeUnit.SECONDS).offset();
+    }
+
+    private void setMarkerWritePermission(String permission) throws Exception {
+        var result = redis.execInContainer("redis-cli", "ACL", "SETUSER", "default", permission);
+        assertThat(result.getExitCode()).isZero();
+        assertThat(result.getStdout().strip()).isEqualTo("OK");
+    }
+
+    private long deniedWriteCount() {
+        Properties stats = redisTemplate.execute((RedisCallback<Properties>) connection ->
+                connection.serverCommands().info("errorstats"));
+        return Long.parseLong(stats.getProperty("errorstat_NOPERM", "count=0").substring("count=".length()));
     }
 
     @Test
@@ -246,8 +339,8 @@ class TransactionAggregationFlowIntegrationTest {
                 """.formatted(eventId, timestamp, currency, amount).getBytes(StandardCharsets.UTF_8);
     }
 
-    private void publishRawPayload(String key, byte[] payload) throws Exception {
-        deadLetterKafkaTemplate.send(COMPLETED_TOPIC, key, payload).get(10, TimeUnit.SECONDS);
+    private RecordMetadata publishRawPayload(String key, byte[] payload) throws Exception {
+        return deadLetterKafkaTemplate.send(COMPLETED_TOPIC, key, payload).get(10, TimeUnit.SECONDS).getRecordMetadata();
     }
 
     private void assertEqualsTotal(String currency, String expected) throws Exception {
